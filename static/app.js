@@ -218,12 +218,12 @@ async function fetchRuntimes() {
   const colBadge = document.getElementById("colStatusBadge");
   colBadge.textContent = col.online ? "ONLINE" : (col.download_pct !== null ? `DOWNLOADING ${col.download_pct}%` : "STOPPED");
   colBadge.className = "badge " + (col.online ? "badge-optimal" : (col.download_pct !== null ? "badge-hybrid-good" : "badge-muted"));
-  let colHtml = `<div>Model: <strong>${col.model}</strong></div><div>Engine: ${col.engine}</div>`;
+  let colHtml = `<div>Model: <strong>${escHtml(col.model)}</strong></div><div>Engine: ${escHtml(col.engine)}</div>`;
   if (col.shards_total > 0) {
     colHtml += `<div>Shards: <strong>${col.shards_done}/${col.shards_total}</strong> (${col.shards_gb} GB)</div>`;
   }
   if (col.download_pct !== null) {
-    colHtml += `<div class="meter"><div class="meter-fill meter-ram" style="width:${col.download_pct}%"></div></div><div class="muted">${col.download_text}</div>`;
+    colHtml += `<div class="meter"><div class="meter-fill meter-ram" style="width:${col.download_pct}%"></div></div><div class="muted">${escHtml(col.download_text)}</div>`;
   }
   document.getElementById("colBody").innerHTML = colHtml;
 
@@ -234,7 +234,7 @@ async function fetchRuntimes() {
   ollBadge.className = "badge " + (oll.online ? "badge-optimal" : "badge-muted");
   const mList = oll.models.map((m) => {
     const tag = m.healthy === false ? ' <span style="color:#fca5a5">(missing blob)</span>' : "";
-    return `<code>${m.name}</code>${m.size_gb ? ` (${m.size_gb}G)` : ""}${tag}`;
+    return `<code>${escHtml(m.name)}</code>${m.size_gb ? ` (${m.size_gb}G)` : ""}${tag}`;
   }).join(", ");
   document.getElementById("ollBody").innerHTML = `<div>${oll.models.length} model(s) detected:</div><div style="margin-top:6px;line-height:1.7">${mList || "None"}</div>`;
   const healthyLocal = oll.models.find((m) => !m.name.includes("cloud") && m.healthy !== false);
@@ -251,23 +251,29 @@ async function fetchRuntimes() {
     `<option value="smart">smart (Colibri MoE)</option>`,
   ];
   if (rt.embedded && rt.embedded.online && rt.embedded.live_models.length) {
-    rt.embedded.live_models.forEach((m) => opts.push(`<option value="embedded:${m}">built-in: ${m}</option>`));
+    rt.embedded.live_models.forEach((m) => opts.push(`<option value="embedded:${escHtml(m)}">built-in: ${escHtml(m)}</option>`));
   }
   if (col.online && col.live_models.length) {
-    col.live_models.forEach((m) => opts.push(`<option value="colibri:${m}">colibri: ${m}</option>`));
+    col.live_models.forEach((m) => opts.push(`<option value="colibri:${escHtml(m)}">colibri: ${escHtml(m)}</option>`));
   }
   if (oll.online) {
     oll.models.forEach((m) => {
       if (m.healthy === false) {
-        opts.push(`<option value="ollama:${m.name}" disabled>ollama: ${m.name} (missing blob)</option>`);
+        opts.push(`<option value="ollama:${escHtml(m.name)}" disabled>ollama: ${escHtml(m.name)} (missing blob)</option>`);
       } else {
         const suffix = m.size_gb ? ` (${m.size_gb}G)` : (m.name.includes("cloud") ? " (cloud)" : "");
-        opts.push(`<option value="ollama:${m.name}">ollama: ${m.name}${suffix}</option>`);
+        opts.push(`<option value="ollama:${escHtml(m.name)}">ollama: ${escHtml(m.name)}${suffix}</option>`);
       }
     });
   }
   chatSel.innerHTML = opts.join("");
-  if ([...chatSel.options].some((o) => o.value === prevVal && !o.disabled)) {
+  // Keep an explicit selection through a temporary outage. Never silently switch to auto.
+  if (prevVal) {
+    if (![...chatSel.options].some(o => o.value === prevVal)) {
+      const offline = new Option(prevVal + " (offline)", prevVal);
+      offline.disabled = true;
+      chatSel.add(offline);
+    }
     chatSel.value = prevVal;
   }
 }
@@ -283,8 +289,8 @@ async function fetchBenchHistory() {
   body.innerHTML = data.benchmarks.map((b) => `
     <tr>
       <td>${b.timestamp}</td>
-      <td>${b.backend}</td>
-      <td><strong>${b.model}</strong></td>
+      <td>${escHtml(b.backend)}</td>
+      <td><strong>${escHtml(b.model)}</strong></td>
       <td>${b.ttft_ms} ms</td>
       <td style="color:#86efac"><strong>${b.decode_tps}</strong></td>
       <td>${b.tokens}${b.exact_token_count ? "" : "~"}</td>
@@ -483,15 +489,20 @@ async function sendChatMessage() {
   const input = document.getElementById("chatInput");
   const text = input.value.trim();
   if (!text || chatState.controller) return;
+  if (document.getElementById("chatModelSelect").selectedOptions?.[0]?.disabled) {
+    showToast("Selected model unavailable. Choose another model or start its engine.");
+    return;
+  }
 
   input.value = "";
   appendChatBubble("user", text);
-  chatState.history.push({ role: "user", content: text });
+  const userMessage = { role: "user", content: text };
 
   const sysPrompt = document.getElementById("chatSystemPrompt").value.trim();
   const messages = sysPrompt
     ? [{ role: "system", content: sysPrompt }, ...chatState.history]
     : [...chatState.history];
+  messages.push(userMessage);
 
   const assistant = appendChatBubble("assistant", "…");
   const sendBtn = document.getElementById("chatSendBtn");
@@ -506,6 +517,7 @@ async function sendChatMessage() {
 
   let replyText = "";
   let thinkText = "";
+  let completed = false;
   try {
     const res = await fetch("/api/chat/stream", {
       method: "POST",
@@ -515,11 +527,12 @@ async function sendChatMessage() {
         model: document.getElementById("chatModelSelect").value,
         messages,
         max_tokens: Number(document.getElementById("chatMaxTokens").value) || 768,
-        temperature: Number(document.getElementById("chatTemp").value) || 0.6,
+        temperature: Number(document.getElementById("chatTemp").value || "0.6"),
         think: document.getElementById("chatAllowThink").checked,
       }),
     });
 
+    if (chatState.controller !== controller) return;
     if (!res.ok) {
       const errData = await res.json().catch(() => ({}));
       throw new Error(errData.error || `HTTP ${res.status}`);
@@ -532,6 +545,7 @@ async function sendChatMessage() {
 
     while (true) {
       const { value, done } = await reader.read();
+      if (chatState.controller !== controller) return;
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const parts = buffer.split("\n\n");
@@ -556,6 +570,7 @@ async function sendChatMessage() {
           const box = document.getElementById("chatMessages");
           box.scrollTop = box.scrollHeight;
         } else if (evt.type === "done") {
+          completed = true;
           if (thinkText) {
             assistant.thinkSum.textContent = `Thinking (${thinkText.length} chars)`;
           }
@@ -563,35 +578,38 @@ async function sendChatMessage() {
             assistant.content.textContent = "(Hit Max Tok while thinking — increase Max Tok or switch to a non-thinking model like qwen2.5:0.5b / fast.)";
           }
           assistant.meta.innerHTML =
-            `<span>${evt.backend} / ${evt.model}</span>` +
+            `<span>${escHtml(evt.backend)} / ${escHtml(evt.model)}</span>` +
             `<span>TTFT ${evt.ttft_ms} ms</span>` +
             `<strong>${evt.decode_tps} tok/s</strong>` +
             `<span>${evt.tokens}${evt.exact ? "" : "~"} tok</span>`;
           infoEl.textContent = `Last: ${evt.decode_tps} tok/s`;
         } else if (evt.type === "error") {
-          assistant.el.classList.add("msg-error");
-          assistant.content.textContent = `Error: ${evt.error}`;
-          infoEl.textContent = "Error";
+          throw new Error(evt.error || "Generation failed");
         }
       }
     }
+    if (!completed) throw new Error("Connection closed before generation finished.");
     if (replyText) {
-      chatState.history.push({ role: "assistant", content: replyText });
+      chatState.history.push(userMessage, { role: "assistant", content: replyText });
     }
   } catch (err) {
+    if (chatState.controller !== controller) return;
     if (err.name === "AbortError") {
+      if (!replyText) assistant.content.textContent = "";
       assistant.meta.textContent = "Generation stopped";
       infoEl.textContent = "Stopped";
-      if (replyText) chatState.history.push({ role: "assistant", content: replyText });
+      if (replyText) chatState.history.push(userMessage, { role: "assistant", content: replyText });
     } else {
       assistant.el.classList.add("msg-error");
       assistant.content.textContent = `Error: ${err.message}`;
       infoEl.textContent = "Error";
     }
   } finally {
-    chatState.controller = null;
-    sendBtn.disabled = false;
-    stopBtn.style.display = "none";
+    if (chatState.controller === controller) {
+      chatState.controller = null;
+      sendBtn.disabled = false;
+      stopBtn.style.display = "none";
+    }
   }
 }
 
@@ -600,6 +618,10 @@ document.getElementById("chatStopBtn").addEventListener("click", () => {
   if (chatState.controller) chatState.controller.abort();
 });
 document.getElementById("chatClearBtn").addEventListener("click", () => {
+  chatState.controller?.abort();
+  chatState.controller = null;
+  document.getElementById("chatSendBtn").disabled = false;
+  document.getElementById("chatStopBtn").style.display = "none";
   chatState.history = [];
   document.getElementById("chatMessages").innerHTML = `
     <div class="chat-empty" id="chatEmpty">
@@ -773,7 +795,7 @@ async function fetchBootstrap(force = false) {
   const jobsHtml = jobKeys.length ? jobKeys.map((k) => {
     const j = bs.jobs[k];
     const pct = j.pct ?? 0;
-    const meta = j.speed_mbs ? `${j.downloaded_mb || 0}/${j.total_mb || "?"} MB · ${j.speed_mbs} MB/s` : (j.error || j.status);
+    const meta = j.status === "downloading" && j.speed_mbs ? `${j.downloaded_mb || 0}/${j.total_mb || "?"} MB · ${j.speed_mbs} MB/s` : (j.error || j.status);
     return `
       <div class="detail-box" style="margin-bottom:6px">
         <div style="display:flex;justify-content:space-between;font-size:12px">
@@ -802,14 +824,14 @@ async function fetchHub() {
       ? `<span class="badge badge-swap-trap">MISSING BLOB</span>`
       : (isLoaded ? `<span class="badge badge-optimal">IN RAM</span>` : `<span class="badge badge-muted">DISK</span>`);
     const actions = isBroken
-      ? `<button class="btn btn-sm btn-ghost hub-rm-btn" data-model="${m.name}">Remove</button>`
-      : (isLoaded ? `<button class="btn btn-sm btn-ghost hub-unload-btn" data-model="${m.name}">Unload</button>` : "");
-    return `<div class="hub-item"><div><strong>${m.name}</strong> <span class="muted">${m.size_gb ? m.size_gb + " GB" : "(cloud)"}</span></div><div style="display:flex;gap:6px;align-items:center">${badge}${actions}</div></div>`;
+      ? `<button class="btn btn-sm btn-ghost hub-rm-btn" data-model="${escHtml(m.name)}">Remove</button>`
+      : (isLoaded ? `<button class="btn btn-sm btn-ghost hub-unload-btn" data-model="${escHtml(m.name)}">Unload</button>` : "");
+    return `<div class="hub-item"><div><strong>${escHtml(m.name)}</strong> <span class="muted">${m.size_gb ? m.size_gb + " GB" : "(cloud)"}</span></div><div style="display:flex;gap:6px;align-items:center">${badge}${actions}</div></div>`;
   }).join("") || `<div class="muted">No Ollama models found.</div>`;
 
   const col = hub.colibri;
   const hfItems = hub.huggingface_cache.map((h) =>
-    `<div class="hub-item"><div><strong>${h.repo}</strong></div><span class="muted">${h.size_gb} GB</span></div>`
+    `<div class="hub-item"><div><strong>${escHtml(h.repo)}</strong></div><span class="muted">${h.size_gb} GB</span></div>`
   ).join("") || `<div class="muted">Empty</div>`;
 
   const extItems = hub.external_engines.map((e) =>
@@ -817,7 +839,7 @@ async function fetchHub() {
   ).join("");
 
   const ggufItems = hub.other_ggufs.map((g) =>
-    `<div class="hub-item"><span>${g.name} (${g.source})</span><span class="muted">${g.size_gb} GB</span></div>`
+    `<div class="hub-item"><span>${escHtml(g.name)} (${g.source})</span><span class="muted">${g.size_gb} GB</span></div>`
   ).join("") || `<div class="muted">No external LM Studio / Jan GGUFs detected.</div>`;
 
   const grid = document.getElementById("hubGrid");
@@ -828,9 +850,9 @@ async function fetchHub() {
     </div>
     <div class="hub-card">
       <div class="rt-head"><h3>Colibri MoE Engine</h3><span class="badge ${col.online ? "badge-optimal" : "badge-hybrid-good"}">${col.online ? "ONLINE" : (col.download_pct !== null ? col.download_pct + "%" : "READY")}</span></div>
-      <div class="hub-item"><span>Model</span><strong>${col.model}</strong></div>
+      <div class="hub-item"><span>Model</span><strong>${escHtml(col.model)}</strong></div>
       <div class="hub-item"><span>Shards</span><span>${col.shards_done}/${col.shards_total || 40} (${col.shards_gb} GB)</span></div>
-      <div class="hub-item"><span>Status</span><span class="muted">${col.install_status}</span></div>
+      <div class="hub-item"><span>Status</span><span class="muted">${escHtml(col.install_status)}</span></div>
     </div>
     <div class="hub-card">
       <div class="rt-head"><h3>Hugging Face Cache</h3><span class="badge badge-muted">${hub.huggingface_cache.length} repos</span></div>
@@ -932,7 +954,7 @@ async function searchModelStore(query) {
     const r = await fetch(`/api/models/search?q=${encodeURIComponent(query)}&limit=14`);
     const d = await r.json();
     if (!d.ok) {
-      resEl.innerHTML = `<div class="muted" style="color:#fca5a5">${d.error}</div>`;
+      resEl.innerHTML = `<div class="muted" style="color:#fca5a5">${escHtml(d.error)}</div>`;
       return;
     }
     countEl.textContent = `${d.models.length} models`;
@@ -950,7 +972,7 @@ async function searchModelStore(query) {
       row.addEventListener("click", () => inspectStoreRepo(row.dataset.repo));
     });
   } catch (err) {
-    resEl.innerHTML = `<div class="muted" style="color:#fca5a5">${err.message}</div>`;
+    resEl.innerHTML = `<div class="muted" style="color:#fca5a5">${escHtml(err.message)}</div>`;
   }
 }
 
@@ -962,11 +984,11 @@ async function inspectStoreRepo(repoId) {
     const r = await fetch(`/api/models/files?repo=${encodeURIComponent(repoId)}`);
     const d = await r.json();
     if (!d.ok) {
-      filesEl.innerHTML = `<div class="muted" style="color:#fca5a5">${d.error}</div>`;
+      filesEl.innerHTML = `<div class="muted" style="color:#fca5a5">${escHtml(d.error)}</div>`;
       return;
     }
     if (!d.files.length) {
-      filesEl.innerHTML = `<div class="muted">No top-level .gguf files found in this repo (it may use subfolders or split shards).</div>`;
+      filesEl.innerHTML = `<div class="muted">No .gguf files found in this repo.</div>`;
       return;
     }
     filesEl.innerHTML = `<div class="muted" style="font-size:11px;margin-bottom:6px">Safe RAM budget on this PC: ~${d.safe_ram_gb} GB</div>` +
@@ -975,7 +997,7 @@ async function inspectStoreRepo(repoId) {
         return `
           <div class="hub-item">
             <div style="min-width:0;overflow:hidden;text-overflow:ellipsis">
-              <strong style="font-size:12px">${f.filename}</strong><br/>
+              <strong style="font-size:12px">${escHtml(f.filename)}</strong><br/>
               <span class="muted" style="font-size:11px">${f.size_gb} GB</span>
             </div>
             <div style="display:flex;gap:6px;align-items:center;flex-shrink:0">
@@ -1001,7 +1023,7 @@ async function inspectStoreRepo(repoId) {
       });
     });
   } catch (err) {
-    filesEl.innerHTML = `<div class="muted" style="color:#fca5a5">${err.message}</div>`;
+    filesEl.innerHTML = `<div class="muted" style="color:#fca5a5">${escHtml(err.message)}</div>`;
   }
 }
 

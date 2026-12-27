@@ -283,23 +283,32 @@ def colibri_action(action: str) -> dict[str, Any]:
 
 def resolve_auto_backend(requested_model: str = "auto") -> dict[str, Any] | None:
     """Select the best live backend for the OpenAI-compatible auto-router."""
+    # An explicit backend is a constraint. Never send its prompt elsewhere.
+    prefix, separator, name = requested_model.strip().partition(":")
+    if prefix == "embedded" and separator:
+        emb = get_embedded_llama_status()
+        if not emb["online"]:
+            return None
+        name = name or emb.get("active_model") or next(iter(emb["live_models"]), "")
+        if not name or (emb["live_models"] and name not in emb["live_models"]):
+            return None
+        return {"backend": "embedded", "base_url": EMBEDDED_LLAMA_URL, "model": name}
+    if prefix == "colibri" and separator:
+        col = get_colibri_status()
+        if not col["online"] or not name:
+            return None
+        return {"backend": "colibri", "base_url": COLIBRI_URL, "model": name}
+    if prefix == "ollama" and separator:
+        oll = get_ollama_status()
+        if not oll["online"] or not name:
+            return None
+        return {"backend": "ollama", "base_url": OLLAMA_URL, "model": name}
+
     emb = get_embedded_llama_status()
     col = get_colibri_status()
     oll = get_ollama_status()
-
-    if requested_model.startswith("embedded:"):
-        if emb["online"]:
-            name = requested_model.split(":", 1)[1] or (emb["active_model"] or "local")
-            return {"backend": "embedded", "base_url": EMBEDDED_LLAMA_URL, "model": name}
-
-    if requested_model == "smart" or requested_model.startswith("colibri:"):
-        if col["online"]:
-            model_name = requested_model.split(":", 1)[1] if ":" in requested_model else (col["live_models"][0] if col["live_models"] else "qwen36-35b")
-            return {"backend": "colibri", "base_url": COLIBRI_URL, "model": model_name}
-
-    if requested_model.startswith("ollama:"):
-        if oll["online"]:
-            return {"backend": "ollama", "base_url": OLLAMA_URL, "model": requested_model.split(":", 1)[1]}
+    if requested_model == "smart" and col["online"] and col["live_models"]:
+        return {"backend": "colibri", "base_url": COLIBRI_URL, "model": col["live_models"][0]}
 
     if requested_model == "fast":
         if emb["online"] and emb["live_models"]:
@@ -327,6 +336,38 @@ def resolve_auto_backend(requested_model: str = "auto") -> dict[str, Any] | None
             chosen = non_vl[0] if non_vl else local[0]
             return {"backend": "ollama", "base_url": OLLAMA_URL, "model": chosen["name"]}
     return None
+
+
+def iter_generation(response: requests.Response, backend: str):
+    """Read Ollama NDJSON or OpenAI SSE, including errors sent after HTTP 200."""
+    # requests can otherwise return bytes or guess Latin-1 for text/event-stream.
+    response.encoding = "utf-8"
+    finished = False
+    for line in response.iter_lines(decode_unicode=True):
+        if not line.strip():
+            continue
+        if backend != "ollama":
+            if not line.startswith("data:"):
+                continue
+            line = line[5:].strip()
+            if line == "[DONE]":
+                return
+        data = json.loads(line)
+        error = data.get("error")
+        if error:
+            if isinstance(error, dict):
+                error = error.get("message") or error
+            raise RuntimeError(str(error))
+        yield data
+        if backend == "ollama":
+            if data.get("done"):
+                return
+        else:
+            choices = data.get("choices") or []
+            if choices and choices[0].get("finish_reason"):
+                finished = True
+    if not finished:
+        raise RuntimeError("Generation stream closed before completion.")
 
 
 def benchmark_live_llm(backend: str, model: str, prompt: str, max_tokens: int = 128) -> dict[str, Any]:
@@ -370,32 +411,19 @@ def benchmark_live_llm(backend: str, model: str, prompt: str, max_tokens: int = 
         with requests.post(url, json=payload, stream=True, timeout=180) as r:
             if r.status_code != 200:
                 return {"ok": False, "error": f"HTTP {r.status_code}: {r.text[:300]}"}
-            for raw_line in r.iter_lines(decode_unicode=True):
-                if not raw_line:
-                    continue
+            for data in iter_generation(r, backend):
                 if backend == "ollama":
-                    data = json.loads(raw_line)
-                    txt = data.get("response", "")
-                    if txt:
-                        if t_first is None:
-                            t_first = time.perf_counter()
-                        chunks.append(txt)
+                    txt = data.get("response") or ""
                     if data.get("done"):
                         eval_count = data.get("eval_count")
                         eval_duration_ns = data.get("eval_duration")
-                        break
                 else:
-                    if not raw_line.startswith("data:"):
-                        continue
-                    body = raw_line[5:].strip()
-                    if body == "[DONE]":
-                        break
-                    data = json.loads(body)
-                    delta = ((data.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
-                    if delta:
-                        if t_first is None:
-                            t_first = time.perf_counter()
-                        chunks.append(delta)
+                    delta = (data.get("choices") or [{}])[0].get("delta") or {}
+                    txt = delta.get("content") or ""
+                if txt:
+                    if t_first is None:
+                        t_first = time.perf_counter()
+                    chunks.append(txt)
                 now_ram = psutil.virtual_memory().used / (1024**3)
                 if now_ram > ram_peak:
                     ram_peak = now_ram
@@ -404,6 +432,8 @@ def benchmark_live_llm(backend: str, model: str, prompt: str, max_tokens: int = 
 
     t_end = time.perf_counter()
     output_text = "".join(chunks)
+    if not output_text.strip():
+        return {"ok": False, "error": "No answer generated. Increase the token limit or try another model."}
     total_s = max(t_end - t_start, 1e-4)
     ttft_ms = round(((t_first or t_end) - t_start) * 1000.0, 0)
     decode_s = max(t_end - (t_first or t_start), 1e-4)
