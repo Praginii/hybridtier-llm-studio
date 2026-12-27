@@ -1,6 +1,6 @@
 ; HybridTier LLM Studio — Inno Setup 6 Windows Installer Script
 #define MyAppName "HybridTier LLM Studio"
-#define MyAppVersion "1.0.0"
+#define MyAppVersion "2.0.0"
 #define MyAppPublisher "Praginii (Open Source)"
 #define MyAppURL "https://github.com/Praginii/hybridtier-llm-studio"
 #define MyAppExeName "HybridTier_LLM.exe"
@@ -40,7 +40,7 @@ Name: "{app}\data"
 Name: "{app}\engines"
 
 [Files]
-Source: "dist\HybridTier_LLM\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "dist\HybridTier_LLM\*"; DestDir: "{app}"; Excludes: "data\*,models\*,engines\*"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"

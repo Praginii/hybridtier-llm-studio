@@ -46,6 +46,8 @@ from runtime_manager import (
     resolve_auto_backend,
     start_ollama_server,
 )
+import native_api
+from studio_v2 import api, gpu_sample
 from turbo_manager import enable_turbo_mode, get_turbo_status, restore_default_mode
 
 _RES_DIR = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
@@ -54,6 +56,10 @@ app = Flask(
     template_folder=os.path.join(_RES_DIR, "templates"),
     static_folder=os.path.join(_RES_DIR, "static"),
 )
+
+app.config["MAX_CONTENT_LENGTH"] = 16 * 1024 * 1024
+app.register_blueprint(api)
+app.register_blueprint(native_api.native)
 
 
 def _safe_int(val, default: int, lo: int | None = None, hi: int | None = None) -> int:
@@ -227,22 +233,17 @@ def api_bootstrap_download_model():
         model_id=body.get("model_id"),
         custom_url=body.get("url"),
         custom_name=body.get("filename"),
+        expected=body.get("sha256"),
     ))
 
 
 @app.route("/api/embedded/start", methods=["POST"])
 def api_embedded_start():
     body = request.get_json(silent=True) or {}
-    hw = _get_hw()
-    model_path = (body.get("model_path") or "").strip()
-    threads = _safe_int(body.get("threads"), int(hw["cpu"].get("recommended_threads") or 4), 1, 128)
-    ctx = _safe_int(body.get("ctx"), 2048, 512, 16384)
-    # Offload layers automatically only on discrete GPUs (Intel UHD shares RAM; default 0 is safer/faster for small GGUF)
-    default_ngl = 32 if hw["gpu"].get("has_discrete_gpu") else 0
-    gpu_layers = _safe_int(body.get("gpu_layers"), default_ngl, 0, 200)
-    if not model_path:
-        return jsonify({"ok": False, "error": "Select a .gguf model first."}), 400
-    return jsonify(start_embedded_llama(model_path, threads=threads, ctx=ctx, gpu_layers=gpu_layers))
+    model = body.get("model_path")
+    if not isinstance(model, str) or not model.strip():
+        return jsonify(ok=False, error="Select a GGUF model first."), 400
+    return jsonify(start_embedded_llama(model.strip(), _get_hw(), gpu_sample(), body))
 
 
 @app.route("/api/embedded/stop", methods=["POST"])
@@ -307,17 +308,19 @@ def api_chat_stream():
     messages = body.get("messages")
     if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
         return jsonify({"error": "Expected a non-empty messages array of objects."}), 400
-    max_tokens = _safe_int(body.get("max_tokens"), 768, 16, 2048)
+    max_tokens = _safe_int(body.get("max_tokens"), 768, 1, 8192)
     temperature = _safe_float(body.get("temperature"), 0.6, 0.0, 1.5)
     allow_think = bool(body.get("think", False))
 
+    if requested.startswith("native:"):
+        return native_api.completion(body)
     target = resolve_auto_backend(requested)
     if not target:
         return jsonify({"error": "Requested model unavailable. Check the selected engine or choose auto."}), 503
 
     backend = target["backend"]
     model = target["model"]
-    rec_threads = int(_get_hw()["cpu"].get("recommended_threads") or 4)
+    rec_threads = min(os.cpu_count() or 4, int((_HW_CACHE or {}).get("cpu", {}).get("recommended_threads") or 4))
 
     def event_stream():
         def sse(obj: dict) -> str:
@@ -342,7 +345,7 @@ def api_chat_stream():
                     "options": {
                         "num_predict": max_tokens,
                         "temperature": temperature,
-                        "num_ctx": 2048,
+                        "num_ctx": 2048 if max_tokens <= 1024 else min(12288, max_tokens + 2048),
                         "num_thread": rec_threads,
                     },
                 }
@@ -497,6 +500,9 @@ def openai_models():
         {"id": "fast", "object": "model", "owned_by": "hybridtier"},
         {"id": "smart", "object": "model", "owned_by": "hybridtier"},
     ]
+    local = native_api.active()
+    if local:
+        models.append({"id": local, "object": "model", "owned_by": "hybridtier"})
     rt = detect_all_runtimes()
     if rt.get("embedded", {}).get("online"):
         for m in rt["embedded"]["live_models"]:
@@ -519,6 +525,8 @@ def openai_chat_completions():
         return jsonify({"error": {"message": "Expected a non-empty messages array of objects.",
                                   "type": "invalid_request_error"}}), 400
     req_model = payload.get("model", "auto").strip() or "auto"
+    if req_model.startswith("native:"):
+        return native_api.completion(payload, openai=True)
     target = resolve_auto_backend(req_model)
     if not target:
         return jsonify({

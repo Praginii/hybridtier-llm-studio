@@ -18,6 +18,8 @@ to unlock maximum real hardware performance during local LLM inference:
 from __future__ import annotations
 
 import json
+import uuid
+import threading
 import os
 import re
 import subprocess
@@ -79,8 +81,9 @@ def _load_state() -> dict[str, Any]:
 
 def _save_state(state: dict[str, Any]) -> None:
     os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w", encoding="utf-8") as f:
+    with open(STATE_FILE+".tmp", "w", encoding="utf-8") as f:
         json.dump(state, f, indent=2)
+    os.replace(STATE_FILE+".tmp",STATE_FILE)
 
 
 def get_power_schemes() -> dict[str, Any]:
@@ -222,116 +225,87 @@ def get_turbo_status(hw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def enable_turbo_mode(pin_p_cores: bool = False, p_core_count: int = 4) -> dict[str, Any]:
-    """Safely activate max OS performance mode and boost active LLM processes."""
-    actions: list[str] = []
-    warnings: list[str] = []
-    state = _load_state()
-    power = get_power_schemes()
-    battery = get_battery_status()
+_turbo_lock = threading.Lock()
 
-    if battery["has_battery"] and not battery["plugged_in"]:
-        warnings.append("Running on battery — plug in the AC charger for full CPU turbo clocks & thermal stability.")
 
-    # Backup original power scheme once before changing
-    if not state.get("original_guid") and power.get("active_guid"):
-        state["original_guid"] = power["active_guid"]
-        state["original_name"] = power["active_name"]
-
-    if os.name == "nt":
-        # Pick Ultimate Performance if already present, else High Performance
-        target_guid = None
-        target_name = None
-        for s in power.get("schemes", []):
-            if "ultimate" in s["name"].lower():
-                target_guid, target_name = s["guid"], s["name"]
-                break
-        if not target_guid:
-            for s in power.get("schemes", []):
-                if s["guid"] == GUID_HIGH_PERF or "high performance" in s["name"].lower():
-                    target_guid, target_name = s["guid"], s["name"]
-                    break
-
-        if target_guid:
-            rc, _ = _run(["powercfg", "/setactive", target_guid])
-            if rc == 0:
-                actions.append(f"Switched power plan to {target_name}")
-            else:
-                warnings.append("Could not switch power plan (try running as Administrator).")
-
-            # Ensure AC processor min/max = 100% (documented powercfg knobs)
-            _run(["powercfg", "/setacvalueindex", target_guid, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, "100"])
-            _run(["powercfg", "/setacvalueindex", target_guid, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMAX, "100"])
-            _run(["powercfg", "/setactive", target_guid])
-            actions.append("Set AC CPU min/max throttle state to 100%")
-        else:
-            warnings.append("No High/Ultimate Performance power scheme found.")
-
-    # Boost active LLM engine processes (High priority + optional P-core affinity)
-    boosted = 0
-    for proc_info in get_active_llm_processes():
-        try:
-            p = psutil.Process(proc_info["pid"])
-            if os.name == "nt":
+def enable_turbo_mode(pin_p_cores=False, p_core_count=4):
+    with _turbo_lock:
+        if os.name != "nt":
+            return {"ok": False, "error": "Power plans require Windows."}
+        if _load_state().get("turbo_active"):
+            return {"ok": False, "error": "Restore the current session first."}
+        power = get_power_schemes()
+        if not power["active_guid"]:
+            return {"ok": False, "error": "Could not capture the current power plan."}
+        guid = str(uuid.uuid4())
+        source = next((s["guid"] for s in power["schemes"] if s["guid"] == GUID_HIGH_PERF),
+                      power["active_guid"])
+        state = dict(turbo_active=True, original_guid=power["active_guid"],
+                     original_name=power["active_name"], temporary=guid, processes=[],
+                     last_changed=time.strftime("%Y-%m-%d %H:%M:%S"))
+        warnings = []
+        if not get_battery_status().get("plugged_in", True):
+            warnings.append("On battery. Connect AC for full performance.")
+        _save_state(state)
+        if _run(["powercfg","/duplicatescheme",source,guid])[0]:
+            _save_state({})
+            return {"ok":False,"error":"Could not duplicate the power plan. No settings changed."}
+        for setting in (GUID_PROCTHROTTLEMAX,GUID_PROCTHROTTLEMIN):
+            if _run(["powercfg","/setacvalueindex",guid,GUID_SUB_PROCESSOR,setting,"100"])[0]:
+                return _rollback(state)
+        if _run(["powercfg","/setactive",guid])[0]:
+            return _rollback(state)
+        for info in get_active_llm_processes():
+            try:
+                p = psutil.Process(info["pid"])
+                original = dict(pid=p.pid, created=p.create_time(), priority=int(p.nice()),
+                                affinity=p.cpu_affinity())
+                state["processes"].append(original)
+                _save_state(state)
                 p.nice(psutil.HIGH_PRIORITY_CLASS)
-            if pin_p_cores and p_core_count >= 2:
-                # On Intel hybrid CPUs, P-cores are the first 2*P logical CPUs (HT pairs)
-                logical = psutil.cpu_count(logical=True) or 4
-                mask = list(range(min(logical, p_core_count * 2)))
-                p.cpu_affinity(mask)
-            boosted += 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    if boosted:
-        msg = f"Elevated priority to HIGH for {boosted} active LLM process(es)"
-        if pin_p_cores:
-            msg += f" + pinned to first {p_core_count * 2} logical P-core threads"
-        actions.append(msg)
-    else:
-        actions.append("No running LLM process needed priority boost right now")
-
-    state["turbo_active"] = True
-    state["pin_p_cores"] = pin_p_cores
-    state["last_changed"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    state["last_actions"] = actions
-    _save_state(state)
-
-    return {"ok": True, "actions": actions, "warnings": warnings}
+                if pin_p_cores:
+                    p.cpu_affinity(original["affinity"][:max(1,2*p_core_count)])
+            except (psutil.Error,OSError,ValueError) as exc:
+                warnings.append(str(exc))
+        actions = ["Temporary performance plan enabled"]
+        state["last_actions"] = actions
+        _save_state(state)
+        return {"ok":True,"actions":actions,"warnings":warnings}
 
 
-def restore_default_mode() -> dict[str, Any]:
-    """Restore original power plan (or Balanced) and reset LLM process priorities."""
-    actions: list[str] = []
-    state = _load_state()
-    restore_guid = state.get("original_guid") or GUID_BALANCED
-    restore_name = state.get("original_name") or "Balanced"
+def _rollback(state):
+    result = _restore(state)
+    return {"ok":False,"error":"Performance plan setup failed. "+result.get("error","Rolled back.")}
 
-    if os.name == "nt":
-        rc, _ = _run(["powercfg", "/setactive", restore_guid])
-        if rc == 0:
-            actions.append(f"Restored power plan to {restore_name}")
-        # Reset processor min back to sensible idle value (5%) on AC
-        _run(["powercfg", "/setacvalueindex", restore_guid, GUID_SUB_PROCESSOR, GUID_PROCTHROTTLEMIN, "5"])
-        _run(["powercfg", "/setactive", restore_guid])
 
-    logical = psutil.cpu_count(logical=True) or 4
-    all_cpus = list(range(logical))
-    reset_count = 0
-    for proc_info in get_active_llm_processes():
+def _restore(state):
+    if not state.get("turbo_active"):
+        return {"ok":True,"actions":["No active Turbo session"]}
+    original = state.get("original_guid")
+    if not original or _run(["powercfg","/setactive",original])[0]:
+        return {"ok":False,"error":"Could not restore original plan. Retry Restore."}
+    pending = []
+    for old in state.get("processes",[]):
         try:
-            p = psutil.Process(proc_info["pid"])
-            if os.name == "nt":
-                p.nice(psutil.NORMAL_PRIORITY_CLASS)
-            p.cpu_affinity(all_cpus)
-            reset_count += 1
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
-            continue
-    if reset_count:
-        actions.append(f"Reset priority & affinity to Normal for {reset_count} LLM process(es)")
+            p = psutil.Process(old["pid"])
+            if p.create_time() == old["created"]:
+                p.nice(old["priority"])
+                p.cpu_affinity(old["affinity"])
+        except psutil.NoSuchProcess:
+            pass
+        except (psutil.Error,OSError,ValueError):
+            pending.append(old)
+    temp = state.get("temporary")
+    if temp and temp != original and not _run(["powercfg","/delete",temp])[0]:
+        state.pop("temporary")
+    state["processes"] = pending
+    if pending or state.get("temporary"):
+        _save_state(state)
+        return {"ok":False,"error":"Original plan active. Some settings could not be restored. Retry Restore."}
+    _save_state({})
+    return {"ok":True,"actions":["Original plan and saved process settings restored"]}
 
-    _save_state({
-        "turbo_active": False,
-        "last_changed": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "last_actions": actions,
-    })
-    return {"ok": True, "actions": actions}
+
+def restore_default_mode():
+    with _turbo_lock:
+        return _restore(_load_state())

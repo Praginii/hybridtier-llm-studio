@@ -10,11 +10,13 @@ Zero external installs, zero winget, zero PATH modification required.
 
 from __future__ import annotations
 
+import atexit
+from collections import deque
+
+from engine_control import Server
 import hashlib
 import os
 import re
-import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -65,8 +67,11 @@ STARTER_GGUF_MODELS: tuple[dict[str, Any], ...] = (
 # Background job state
 _LOCK = threading.Lock()
 _JOBS: dict[str, dict[str, Any]] = {}
-_EMBEDDED_PROC: subprocess.Popen | None = None
-_EMBEDDED_MODEL_NAME: str | None = None
+SERVER = Server(os.path.join(APP_DIR, "data"))
+atexit.register(SERVER.stop)
+_QUEUE = deque()
+_TASKS = {}
+_RUNNING = False
 
 
 def _ensure_dirs() -> None:
@@ -138,14 +143,16 @@ def get_embedded_llama_status() -> dict[str, Any]:
                 models = [m.get("id", "") for m in data.get("data", [])]
         except Exception:
             pass
-    if not models and online and _EMBEDDED_MODEL_NAME:
-        models = [_EMBEDDED_MODEL_NAME]
+    managed = SERVER.status(online)
+    if not models and online and managed["model"]:
+        models = [managed["model"]]
     return {
         "installed": bool(exe),
         "exe": exe,
         "online": online,
         "url": EMBEDDED_LLAMA_URL,
-        "active_model": _EMBEDDED_MODEL_NAME if online else None,
+        "active_model": managed["model"] if online else None,
+        "managed": managed,
         "live_models": models,
     }
 
@@ -153,6 +160,8 @@ def get_embedded_llama_status() -> dict[str, Any]:
 def _set_job(job_id: str, **updates: Any) -> None:
     with _LOCK:
         cur = _JOBS.get(job_id, {})
+        if cur.get("status") in ("pausing", "cancelling") and updates.get("status") == "downloading":
+            return
         cur.update(updates)
         cur["updated_at"] = time.strftime("%H:%M:%S")
         _JOBS[job_id] = cur
@@ -160,14 +169,35 @@ def _set_job(job_id: str, **updates: Any) -> None:
 
 def _reserve_job(job_id: str, status: str, label: str) -> bool:
     with _LOCK:
-        if _JOBS.get(job_id, {}).get("status") in ("resolving", "downloading", "extracting"):
+        if _JOBS.get(job_id, {}).get("status") in ("resolving", "downloading", "extracting", "paused", "queued", "pausing", "cancelling", "verifying"):
             return False
         _JOBS[job_id] = {"status": status, "label": label, "pct": 0,
                          "updated_at": time.strftime("%H:%M:%S")}
         return True
 
 
-def _download_file(url: str, dest_path: str, job_id: str, label: str) -> None:
+class Interrupted(Exception):
+    pass
+
+
+def _checkpoint(job_id, verifying=False):
+    with _LOCK:
+        job = _JOBS.get(job_id, {})
+        if job.get("status") in ("pausing", "cancelling"):
+            raise Interrupted
+        if verifying:
+            job["status"] = "verifying"
+
+
+def _digest(path):
+    sha = hashlib.sha256()
+    with open(path, "rb") as f:
+        for block in iter(lambda: f.read(1024 * 1024), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
+def _download_file(url: str, dest_path: str, job_id: str, label: str, expected=None) -> None:
     # Two repositories can have the same basename. Keep their partial files separate.
     source = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
     part_path = f"{dest_path}.{source}.part"
@@ -202,6 +232,7 @@ def _download_file(url: str, dest_path: str, job_id: str, label: str) -> None:
         bytes_since = 0
         with open(part_path, mode) as f:
             for chunk in r.iter_content(chunk_size=1024 * 512):
+                _checkpoint(job_id)
                 if not chunk:
                     continue
                 if r.status_code == 206 and downloaded + len(chunk) > end + 1:
@@ -221,6 +252,7 @@ def _download_file(url: str, dest_path: str, job_id: str, label: str) -> None:
                     pct=pct,
                     speed_mbs=round(speed_mbs, 2),
                 )
+    _checkpoint(job_id, verifying=True)
     if not downloaded or (total is not None and downloaded != total):
         raise RuntimeError(f"Incomplete download ({downloaded} of {total} bytes). Retry to resume.")
     if dest_path.lower().endswith(".gguf"):
@@ -229,10 +261,22 @@ def _download_file(url: str, dest_path: str, job_id: str, label: str) -> None:
         if not valid:
             os.remove(part_path)
             raise RuntimeError("The server did not return a GGUF model.")
+    if expected and _digest(part_path) != expected:
+        os.remove(part_path)
+        raise RuntimeError("SHA-256 mismatch. Existing file was kept.")
     os.replace(part_path, dest_path)
 
 
-def _resolve_llama_windows_asset() -> tuple[str, str, str]:
+def _asset(rel, asset):
+    digest = asset.get("digest") or ""
+    if not re.fullmatch(r"sha256:[a-fA-F0-9]{64}", digest):
+        raise RuntimeError("Release has no SHA-256 digest. Engine installation stopped.")
+    if not re.fullmatch(r"[\w.-]+\.zip", asset["name"], re.I):
+        raise RuntimeError("Invalid archive name.")
+    return rel.get("tag_name", ""), asset["name"], asset["browser_download_url"], digest[7:].lower()
+
+
+def _resolve_llama_windows_asset() -> tuple[str, str, str, str]:
     """Find latest official llama.cpp Windows Vulkan x64 zip."""
     rels = requests.get(
         "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=15",
@@ -243,11 +287,11 @@ def _resolve_llama_windows_asset() -> tuple[str, str, str]:
         for asset in rel.get("assets", []):
             name = asset.get("name", "")
             if re.match(r"llama-.*-bin-win-vulkan-x64\.zip$", name, re.I):
-                return rel.get("tag_name", ""), name, asset["browser_download_url"]
+                return _asset(rel, asset)
     raise RuntimeError("Could not find Windows Vulkan zip in recent llama.cpp releases.")
 
 
-def _resolve_colibri_windows_asset() -> tuple[str, str, str]:
+def _resolve_colibri_windows_asset() -> tuple[str, str, str, str]:
     """Find latest official Colibri Windows x86_64 release zip."""
     rel = requests.get(
         "https://api.github.com/repos/JustVugg/colibri/releases/latest",
@@ -257,7 +301,7 @@ def _resolve_colibri_windows_asset() -> tuple[str, str, str]:
     for asset in rel.get("assets", []):
         name = asset.get("name", "")
         if re.match(r"colibri-.*-windows-x86_64\.zip$", name, re.I):
-            return rel.get("tag_name", ""), name, asset["browser_download_url"]
+            return _asset(rel, asset)
     raise RuntimeError("Could not find Windows x86_64 zip in latest Colibri release.")
 
 
@@ -272,14 +316,14 @@ def install_portable_engine_async(engine_id: str) -> dict[str, Any]:
         try:
             _ensure_dirs()
             if engine_id == "llama_cpp":
-                tag, name, url = _resolve_llama_windows_asset()
+                tag, name, url, digest = _resolve_llama_windows_asset()
                 dest_dir = LLAMA_DIR
             else:
-                tag, name, url = _resolve_colibri_windows_asset()
+                tag, name, url, digest = _resolve_colibri_windows_asset()
                 dest_dir = COLIBRI_PORTABLE_DIR
 
             zip_path = os.path.join(ENGINES_DIR, name)
-            _download_file(url, zip_path, job_id, f"{engine_id} {tag} ({name})")
+            _download_file(url, zip_path, job_id, f"{engine_id} {tag} ({name})", digest)
             _set_job(job_id, status="extracting", label=f"Extracting {name}…", pct=99.0)
             dest_real = os.path.realpath(dest_dir)
             with zipfile.ZipFile(zip_path, "r") as zf:
@@ -300,12 +344,14 @@ def install_portable_engine_async(engine_id: str) -> dict[str, Any]:
     return {"ok": True, "job_id": job_id, "message": f"Started portable {engine_id} setup inside app folder."}
 
 
-def download_gguf_async(model_id: str | None = None, custom_url: str | None = None, custom_name: str | None = None) -> dict[str, Any]:
+def download_gguf_async(model_id: str | None = None, custom_url: str | None = None, custom_name: str | None = None, expected=None) -> dict[str, Any]:
     _ensure_dirs()
     url = None
     filename = None
     label = None
 
+    if expected is not None and (not isinstance(expected, str) or not re.fullmatch("[0-9a-f]{64}", expected)):
+        return {"ok": False, "error": "Invalid SHA-256."}
     if model_id:
         match = next((m for m in STARTER_GGUF_MODELS if m["id"] == model_id), None)
         if not match:
@@ -314,9 +360,11 @@ def download_gguf_async(model_id: str | None = None, custom_url: str | None = No
         filename = match["filename"]
         label = match["name"]
     elif custom_url:
+        if not isinstance(custom_url, str) or (custom_name and not isinstance(custom_name, str)):
+            return {"ok": False, "error": "Invalid download parameters."}
         url = custom_url.strip()
-        if not url.lower().startswith(("https://", "http://")):
-            return {"ok": False, "error": "URL must start with https:// or http://"}
+        if not url.lower().startswith("https://"):
+            return {"ok": False, "error": "Use an HTTPS download URL."}
         filename = (custom_name or os.path.basename(url.split("?")[0]) or "model.gguf").strip()
         filename = re.sub(r"[^a-zA-Z0-9._-]", "_", filename)
         if not filename.lower().endswith(".gguf"):
@@ -327,84 +375,92 @@ def download_gguf_async(model_id: str | None = None, custom_url: str | None = No
 
     dest_path = os.path.join(MODELS_DIR, filename)
     job_id = f"model:{os.path.normcase(filename)}"
-    if not _reserve_job(job_id, "downloading", label):
-        return {"ok": True, "job_id": job_id, "message": f"{filename} is already downloading."}
+    if not _reserve_job(job_id, "queued", label):
+        return {"ok": True, "job_id": job_id, "message": f"{filename} is already in the queue."}
+    with _LOCK:
+        _TASKS[job_id] = (url, dest_path, job_id, label, expected)
+        _enqueue(job_id)
+    return {"ok": True, "job_id": job_id, "message": f"Queued {filename}."}
 
-    def worker() -> None:
+
+def _enqueue(key):
+    global _RUNNING
+    _QUEUE.append(key)
+    if not _RUNNING:
+        _RUNNING = True
+        threading.Thread(target=_worker, daemon=True).start()
+
+
+def _worker():
+    global _RUNNING
+    while True:
+        with _LOCK:
+            if not _QUEUE:
+                _RUNNING = False
+                return
+            key = _QUEUE.popleft()
+            job = _JOBS[key]
+            task = _TASKS[key]
+            job.update(status="downloading", error=None)
         try:
-            _download_file(url, dest_path, job_id, label)
-            _set_job(job_id, status="done", label=f"Ready: {filename}", pct=100.0, path=dest_path)
+            _download_file(*task)
+            state, error = "done", None
+        except Interrupted:
+            state, error = "paused", None
         except Exception as exc:
-            _set_job(job_id, status="error", error=str(exc), label=f"Failed: {exc}")
+            state, error = "error", str(exc)
+        with _LOCK:
+            if job["status"] == "cancelling":
+                state, error = "cancelled", None
+            elif job["status"] == "pausing":
+                state, error = "paused", None
+            job.update(status=state, error=error)
+            if state == "done":
+                job.update(pct=100, path=task[1], verified=bool(task[4]))
+            if state in ("done", "cancelled"):
+                del _TASKS[key]
 
-    threading.Thread(target=worker, daemon=True).start()
-    return {"ok": True, "job_id": job_id, "message": f"Downloading {filename} into app models/ folder."}
+
+def control_download(key, action):
+    with _LOCK:
+        if not isinstance(key, str) or key not in _TASKS:
+            return {"ok": False, "error": "No such pending download."}
+        job = _JOBS[key]
+        status = job["status"]
+        if action == "resume" and status in ("paused", "error"):
+            job.update(status="queued", error=None)
+            _enqueue(key)
+        elif action in ("pause", "cancel") and status == "downloading":
+            job["status"] = "pausing" if action == "pause" else "cancelling"
+        elif action in ("pause", "cancel") and status in ("queued", "paused", "error"):
+            if status == "queued":
+                _QUEUE.remove(key)
+            job["status"] = "paused" if action == "pause" else "cancelled"
+            job["error"] = None
+            if action == "cancel":
+                del _TASKS[key]
+        else:
+            return {"ok": False, "error": "Action unavailable for this transfer."}
+        return {"ok": True, "status": job["status"]}
 
 
-def start_embedded_llama(model_path: str, threads: int = 4, ctx: int = 2048, gpu_layers: int = 0) -> dict[str, Any]:
-    global _EMBEDDED_PROC, _EMBEDDED_MODEL_NAME
+def start_embedded_llama(model_path, hw, gpu, options):
+    from engine_control import plan_launch
     exe = find_portable_llama_server()
     if not exe:
-        return {"ok": False, "error": "Portable llama.cpp is not downloaded yet. Click 'Install Portable llama.cpp' first."}
-    if not os.path.isfile(model_path):
-        # Allow bare filename inside models/
-        cand = os.path.join(MODELS_DIR, os.path.basename(model_path))
-        if os.path.isfile(cand):
-            model_path = cand
-        else:
-            return {"ok": False, "error": f"Model file not found: {model_path}"}
-
-    # Stop previous embedded server if running
-    stop_embedded_llama()
-    time.sleep(0.3)
-
-    cmd = [
-        exe,
-        "-m", model_path,
-        "--host", "127.0.0.1",
-        "--port", "8080",
-        "--no-webui",
-        "-c", str(max(512, min(ctx, 16384))),
-        "-t", str(max(1, threads)),
-        "-ngl", str(max(0, gpu_layers)),
-    ]
-    kwargs: dict[str, Any] = {
-        "cwd": os.path.dirname(exe),
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
-        "stdin": subprocess.DEVNULL,
-    }
-    if os.name == "nt":
-        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW | subprocess.CREATE_NEW_PROCESS_GROUP
+        return {"ok": False, "error": "Install the portable llama.cpp engine first."}
+    path = os.path.realpath(os.path.join(MODELS_DIR, model_path))
+    if not path.lower().endswith(".gguf") or not os.path.isfile(path):
+        return {"ok": False, "error": "Select an existing GGUF model."}
     try:
-        _EMBEDDED_PROC = subprocess.Popen(cmd, **kwargs)
-        _EMBEDDED_MODEL_NAME = os.path.basename(model_path)
-        for _ in range(30):
-            if is_embedded_llama_online():
-                return {"ok": True, "message": f"Built-in llama-server running {_EMBEDDED_MODEL_NAME} on 127.0.0.1:8080"}
-            if _EMBEDDED_PROC.poll() is not None:
-                return {"ok": False, "error": f"llama-server exited early (code {_EMBEDDED_PROC.returncode})."}
-            time.sleep(0.5)
-        return {"ok": True, "message": f"llama-server launched for {_EMBEDDED_MODEL_NAME}; still loading model…"}
-    except Exception as exc:
+        config = plan_launch(os.path.getsize(path), hw, gpu, options)
+        return SERVER.start(exe, path, config)
+    except (OSError, TypeError, ValueError, OverflowError) as exc:
         return {"ok": False, "error": str(exc)}
 
 
-def stop_embedded_llama() -> dict[str, Any]:
-    global _EMBEDDED_PROC, _EMBEDDED_MODEL_NAME
-    if _EMBEDDED_PROC is not None:
-        try:
-            _EMBEDDED_PROC.terminate()
-            _EMBEDDED_PROC.wait(timeout=5)
-        except Exception:
-            try:
-                _EMBEDDED_PROC.kill()
-            except Exception:
-                pass
-        _EMBEDDED_PROC = None
-        _EMBEDDED_MODEL_NAME = None
-        return {"ok": True, "message": "Stopped built-in llama-server."}
-    return {"ok": True, "message": "Built-in llama-server was not running."}
+def stop_embedded_llama():
+    return SERVER.stop()
 
 
 def search_hf_gguf_models(query: str, limit: int = 12) -> dict[str, Any]:
@@ -480,6 +536,7 @@ def list_hf_repo_ggufs(repo_id: str, total_ram_gb: float = 16.0) -> dict[str, An
             files.append({
                 "filename": os.path.basename(path),
                 "repo_path": path,
+                "sha256": (entry.get("lfs") or {}).get("sha256"),
                 "size_gb": size_gb,
                 "fit": fit,
                 "url": dl_url,

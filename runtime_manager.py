@@ -34,6 +34,8 @@ BENCH_FILE = os.path.join(DATA_DIR, "benchmarks.json")
 from engine_bootstrap import (
     EMBEDDED_LLAMA_URL,
     get_embedded_llama_status,
+    COLIBRI_PORTABLE_DIR,
+    _find_exe_recursive,
 )
 
 OLLAMA_URL = "http://127.0.0.1:11434"
@@ -143,8 +145,13 @@ def get_ollama_status() -> dict[str, Any]:
     }
 
 
+def _colibri_cli():
+    return _find_exe_recursive(COLIBRI_PORTABLE_DIR, "coli") or COLIBRI_CLI
+
+
 def get_colibri_status() -> dict[str, Any]:
-    present = os.path.isfile(COLIBRI_CLI)
+    cli = _colibri_cli()
+    present = os.path.isfile(cli)
     online, models_data = _check_http_json(f"{COLIBRI_URL}/v1/models", timeout=1.2)
     parsed: dict[str, str] = {}
     download_pct = None
@@ -155,8 +162,8 @@ def get_colibri_status() -> dict[str, Any]:
         if py_exe:
             try:
                 res = subprocess.run(
-                    [py_exe, COLIBRI_CLI, "status"],
-                    cwd=COLIBRI_DIR,
+                    [py_exe, cli, "status"],
+                    cwd=os.path.dirname(cli),
                     capture_output=True,
                     text=True,
                     timeout=6,
@@ -190,7 +197,7 @@ def get_colibri_status() -> dict[str, Any]:
 
     return {
         "installed": present,
-        "dir": COLIBRI_DIR,
+        "dir": os.path.dirname(cli),
         "online": online,
         "url": COLIBRI_URL,
         "model": parsed.get("model", "None"),
@@ -247,8 +254,9 @@ def start_ollama_server() -> dict[str, Any]:
 
 
 def colibri_action(action: str) -> dict[str, Any]:
-    if not os.path.isfile(COLIBRI_CLI):
-        return {"ok": False, "error": "Colibri repo not found in workspace."}
+    cli = _colibri_cli()
+    if not os.path.isfile(cli):
+        return {"ok": False, "error": "Install portable Colibri with its coli launcher first."}
     if action not in ("start", "stop", "status"):
         return {"ok": False, "error": f"Unsupported action: {action}"}
     py_exe = _python_exe()
@@ -257,8 +265,8 @@ def colibri_action(action: str) -> dict[str, Any]:
     try:
         if action == "start":
             res = subprocess.run(
-                [py_exe, COLIBRI_CLI, "start", "--background"],
-                cwd=COLIBRI_DIR,
+                [py_exe, cli, "start", "--background"],
+                cwd=os.path.dirname(cli),
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -266,8 +274,8 @@ def colibri_action(action: str) -> dict[str, Any]:
             )
         else:
             res = subprocess.run(
-                [py_exe, COLIBRI_CLI, action],
-                cwd=COLIBRI_DIR,
+                [py_exe, cli, action],
+                cwd=os.path.dirname(cli),
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -276,6 +284,7 @@ def colibri_action(action: str) -> dict[str, Any]:
         return {
             "ok": res.returncode == 0,
             "output": (res.stdout or res.stderr or "").strip(),
+            "error": (res.stderr or res.stdout or "Colibri failed. Run its model setup first.").strip() if res.returncode else None,
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
