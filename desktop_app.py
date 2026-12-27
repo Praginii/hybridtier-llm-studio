@@ -10,12 +10,11 @@ import os
 import socket
 import sys
 import threading
-import time
 
 from PyQt6.QtCore import QUrl
-from PyQt6.QtGui import QColor, QPalette
+from PyQt6.QtGui import QColor, QPalette, QDesktopServices
 from PyQt6.QtWebEngineWidgets import QWebEngineView
-from PyQt6.QtWidgets import QApplication, QMainWindow
+from PyQt6.QtWidgets import QApplication, QMainWindow, QFileDialog
 from werkzeug.serving import make_server
 
 import app as backend
@@ -51,7 +50,7 @@ class HybridTierWindow(QMainWindow):
     def __init__(self, url: str, server_thread: ServerThread | None):
         super().__init__()
         self.server_thread = server_thread
-        self.setWindowTitle("HybridTier LLM Studio — Unified CPU · RAM · GPU · NVMe")
+        self.setWindowTitle("HybridTier Studio 2.0 • Local inference")
         self.resize(1380, 880)
         self.setMinimumSize(960, 640)
 
@@ -61,8 +60,23 @@ class HybridTierWindow(QMainWindow):
 
         self.web = QWebEngineView(self)
         self.web.page().setBackgroundColor(QColor("#080b12"))
+        self.web.page().profile().downloadRequested.connect(self.save_download)
+        self.web.page().newWindowRequested.connect(self.open_release)
         self.web.load(QUrl(url))
         self.setCentralWidget(self.web)
+
+    def save_download(self, item):
+        path, _ = QFileDialog.getSaveFileName(self, "Export", item.downloadFileName())
+        if path:
+            item.setDownloadDirectory(os.path.dirname(path))
+            item.setDownloadFileName(os.path.basename(path))
+            item.accept()
+
+    def open_release(self, request):
+        url = request.requestedUrl()
+        if url.scheme() == "https" and url.host() == "github.com" and url.path().startswith(
+                "/Praginii/hybridtier-llm-studio/releases/"):
+            QDesktopServices.openUrl(url)
 
     def closeEvent(self, event) -> None:
         try:
@@ -76,20 +90,19 @@ class HybridTierWindow(QMainWindow):
 
 
 def main() -> None:
+    if "--self-test" in sys.argv:
+        from native_qwen import cpu_kernel
+        client = backend.app.test_client()
+        for path in ("/", "/static/app.js", "/static/studio.js", "/static/studio.css"):
+            if client.get(path).status_code != 200:
+                sys.exit(2)
+        if "--require-avx2" in sys.argv and not cpu_kernel():
+            sys.exit(3)
+        return
     os.environ["HYBRIDTIER_NO_BROWSER"] = "1"
-    # If an instance is already serving on 5055, attach cleanly to it
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        already_running = (s.connect_ex(("127.0.0.1", 5055)) == 0)
-
-    server_thread = None
-    if already_running:
-        port = 5055
-    else:
-        port = _find_free_port(5055)
-        server_thread = ServerThread(port)
-        server_thread.start()
-        time.sleep(0.35)
-
+    port = _find_free_port(int(os.environ.get("HYBRIDTIER_PORT","5055")))
+    server_thread = ServerThread(port)
+    server_thread.start()
     qt_app = QApplication(sys.argv)
     qt_app.setApplicationName("HybridTier LLM Studio")
     win = HybridTierWindow(f"http://127.0.0.1:{port}", server_thread)

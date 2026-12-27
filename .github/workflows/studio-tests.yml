@@ -1,0 +1,50 @@
+name: Studio tests
+
+on:
+  push:
+    branches: [main, 'feature/studio-v2']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install server dependencies
+        run: python -m pip install "Flask>=3" "requests>=2.31" "psutil>=5.9" "numpy>=1.26" regex threadpoolctl
+      - run: python -m compileall -q -x '[/\\]\.git[/\\]' .
+      - run: node --check static/app.js
+      - run: node --check static/studio.js
+      - run: node --test tests/chat.test.js
+      - name: Compile packed CPU kernel
+        shell: cmd
+        run: call build_cpu.bat
+      - run: python -m unittest discover -s tests -v
+        env:
+          REQUIRE_HT_KERNEL: '1'
+      - name: Build Windows preview
+        if: github.event_name == 'push'
+        run: |
+          python -m pip install -r requirements.txt "PyInstaller>=6"
+          if ($LASTEXITCODE) { exit 1 }
+          python -m PyInstaller --noconfirm --windowed --onedir --name HybridTier_LLM --add-binary "ht_cpu.dll;." --add-data "templates;templates" --add-data "static;static" desktop_app.py
+          if ($LASTEXITCODE) { exit 1 }
+          $smoke = Start-Process -FilePath ".\dist\HybridTier_LLM\HybridTier_LLM.exe" -ArgumentList "--self-test","--require-avx2" -WindowStyle Hidden -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "Frozen app smoke test failed ($($smoke.ExitCode))" }
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
+      - uses: actions/upload-artifact@v4
+        if: github.event_name == 'push'
+        with:
+          name: HybridTier-Studio-2-Windows-x64
+          path: installer_out/*.exe
+          if-no-files-found: error
+          retention-days: 30

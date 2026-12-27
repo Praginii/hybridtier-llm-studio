@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>HybridTier LLM — Adaptive CPU · RAM · GPU · NVMe Orchestrator</title>
   <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+  <link rel="stylesheet" href="{{ url_for('static', filename='studio.css') }}" />
 </head>
 <body>
   <div class="bg-orb orb-1"></div>
@@ -14,11 +15,12 @@
     <div class="brand">
       <div class="logo">HT</div>
       <div>
-        <h1>HybridTier <span>LLM</span></h1>
-        <p class="subtitle">4-Tier Adaptive Local Inference · VRAM · Vulkan iGPU · RAM · NVMe Streaming</p>
+        <h1>HybridTier <span>Studio</span> <small>2.0</small></h1>
+        <p class="subtitle">Local inference workspace</p>
       </div>
     </div>
     <div class="topbar-actions">
+      <button id="update" class="btn btn-ghost">Check updates</button>
       <span id="hwTierBadge" class="tier-pill">Probing hardware…</span>
       <button id="refreshAllBtn" class="btn btn-ghost">↻ Refresh</button>
       <a href="/api/report.md" class="btn btn-primary">↓ Export Report</a>
@@ -26,6 +28,27 @@
   </header>
 
   <main class="container">
+    <section id="meters" aria-label="Live resource monitor">
+      <div><span>CPU load</span><b id="stat0">—</b><canvas width="160" height="38" aria-hidden="true"></canvas></div>
+      <div><span>RAM used</span><b id="stat1">—</b><canvas width="160" height="38" aria-hidden="true"></canvas></div>
+      <div><span>GPU activity</span><b id="stat2">—</b><canvas width="160" height="38" aria-hidden="true"></canvas></div>
+      <div><span>Disk reads</span><b id="stat3">—</b><canvas width="160" height="38" aria-hidden="true"></canvas></div>
+      <div><span>Last decode</span><b id="stat4">—</b><canvas width="160" height="38" aria-hidden="true"></canvas></div>
+    </section>
+    <!-- Navigation Tabs -->
+    <div class="tabs">
+      <button class="tab active" data-tab="chat">Chat</button>
+      <button class="tab" data-tab="native">Native engine</button>
+      <button class="tab" data-tab="overview">Hardware &amp; estimates</button>
+      <button class="tab" data-tab="hub">Engines &amp; downloads</button>
+      <button class="tab" data-tab="store">Model store</button>
+      <button class="tab" data-tab="turbo">Turbo</button>
+      <button class="tab" data-tab="matrix">Placement</button>
+      <button class="tab" data-tab="custom">Calculator</button>
+      <button class="tab" data-tab="runtimes">Benchmarker</button>
+    </div>
+
+    <section class="tab-panel" id="tab-overview">
     <!-- Live Hardware Telemetry -->
     <section class="hw-grid" id="hwGrid">
       <div class="card hw-card">
@@ -64,7 +87,7 @@
     <section class="section">
       <div class="section-head">
         <h2>Optimal Hybrid Picks For This Machine</h2>
-        <span class="muted">Zero OS pagefile thrashing — every model uses the right memory tier</span>
+        <span class="muted">Planning estimates • actual use depends on the engine</span>
       </div>
       <div class="picks-grid" id="picksGrid"></div>
     </section>
@@ -74,7 +97,7 @@
       <div class="section-head">
         <div>
           <h2>4-Tier Memory Placement Visualizer</h2>
-          <p class="muted" id="selectedModelSub">Click any model below or use the custom calculator to inspect exact GB placement.</p>
+          <p class="muted" id="selectedModelSub">Click any model below or use the custom calculator to inspect estimated placement.</p>
         </div>
         <div id="selectedFitBadge" class="badge badge-optimal">—</div>
       </div>
@@ -94,25 +117,53 @@
       <div class="pipeline-details" id="pipelineDetails"></div>
     </section>
 
-    <!-- Navigation Tabs -->
-    <div class="tabs">
-      <button class="tab active" data-tab="chat">💬 Live Chat</button>
-      <button class="tab" data-tab="hub">🧩 All Engines Hub</button>
-      <button class="tab" data-tab="store">🌐 Model Store</button>
-      <button class="tab" data-tab="turbo">⚡ Turbo &amp; OC Guard</button>
-      <button class="tab" data-tab="matrix">Model Placement Matrix</button>
-      <button class="tab" data-tab="custom">Custom Model Calculator</button>
-      <button class="tab" data-tab="runtimes">Benchmarker</button>
-    </div>
+    </section>
+    <section class="tab-panel" id="tab-native">
+      <div class="card native-panel">
+        <div class="section-head"><div><h2>HybridTier Native</h2>
+          <p class="muted">Dense Qwen2 and Qwen2.5 · Text chat · GGUF v3</p></div>
+          <span id="nativeState" class="tier-pill">Unloaded</span></div>
+        <div class="native-fields">
+          <label>Installed weights<select id="nativeModel"></select></label>
+          <label>CPU threads<select id="threads"><option value="0">Auto tune</option></select></label>
+          <label>Total tile cache (MiB)<input type="number" id="ramCap" min="32" max="8192" step="32" value="2048"></label>
+          <label>Compute<select id="gpuCap"><option value="0">CPU only</option><option value="128">OpenCL · 128 MiB</option><option value="512">OpenCL · 512 MiB</option><option value="1024">OpenCL · 1 GiB</option></select></label>
+        </div>
+        <div class="row"><button class="btn btn-primary" id="nativeLoad">Load &amp; chat</button>
+        <button class="btn btn-ghost" id="nativeUnload">Unload</button>
+        <button class="btn btn-ghost" data-go="hub">Get a GGUF model</button></div>
+        <p class="muted">CPU only works without graphics drivers. Auto tune compares thread counts on this machine.
+        OpenCL uses part of the same budget and falls back to CPU. The cache shrinks under memory pressure.</p>
+        <div class="allocation"><div id="cpuFill"></div><div id="gpuFill"></div></div>
+        <div id="nativeStats" class="row"></div>
+        <p id="nativeInfo" class="muted" role="status"></p>
+        <p class="muted">File reads include data served from the operating system cache. GPU calls count completed OpenCL projections.</p>
+      </div>
+    </section>
 
     <!-- Tab 0: Live Streaming Chat Panel -->
     <section class="tab-panel active" id="tab-chat">
+      <div class="start-card">
+        <div class="power-icon" aria-hidden="true">ϟ</div>
+        <div><h2 id="quickTitle">Start local AI</h2><p class="muted" id="quickHint">Checking this PC for a compatible model…</p></div>
+        <button class="btn btn-primary" id="quick" disabled>Start on this PC</button>
+      </div>
+      <div class="workspace">
+      <aside class="card history">
+        <button class="btn btn-primary" id="newChat">＋ New chat</button>
+        <input type="search" id="findChat" placeholder="Search chats" aria-label="Search chats">
+        <div id="chatList"></div>
+        <div class="row" id="chatTools" hidden><button id="rename" class="btn-chip">Rename</button>
+        <button id="export" class="btn-chip">Export</button><button id="delete" class="btn-chip">Delete</button></div>
+        <label class="muted"><input id="remember" type="checkbox" checked> Save chats on this PC</label>
+      </aside>
       <div class="card chat-shell">
         <div class="chat-toolbar">
           <div class="chat-toolbar-left">
             <label class="chat-lbl">Model</label>
             <select id="chatModelSelect">
-              <option value="auto">auto (Best live backend)</option>
+              <option value="hybridtier">HybridTier Native</option>
+              <option value="auto">Auto · all local engines</option>
               <option value="fast">fast (Fastest local model)</option>
               <option value="smart">smart (Colibri MoE)</option>
             </select>
@@ -120,7 +171,7 @@
           </div>
           <div class="chat-toolbar-right">
             <label class="chat-lbl">Max Tok</label>
-            <input type="number" id="chatMaxTokens" value="768" min="64" max="2048" style="width:82px" />
+            <input type="number" id="chatMaxTokens" value="768" min="1" max="8192" style="width:82px" />
             <label class="chat-lbl">Temp</label>
             <input type="number" id="chatTemp" value="0.6" min="0" max="1.5" step="0.1" style="width:68px" />
             <label class="chat-lbl" style="display:flex;align-items:center;gap:4px;cursor:pointer" title="Disable reasoning overhead on supported models">
@@ -137,8 +188,9 @@
 
         <div class="chat-messages" id="chatMessages">
           <div class="chat-empty" id="chatEmpty">
-            <strong>HybridTier Live Chat</strong>
-            <p class="muted">Real-time streaming chat with live TTFT, decode tok/s, and automatic routing between Ollama and Colibri.</p>
+            <strong>What would you like to work on?</strong>
+            <p class="muted">Use the start button above or select an engine you already run.</p>
+            <div class="row"><button class="btn btn-ghost" data-go="native">Native engine</button><button class="btn btn-ghost" data-go="store">Browse models</button></div>
           </div>
         </div>
 
@@ -149,6 +201,7 @@
             <button id="chatStopBtn" class="btn btn-sm btn-ghost" style="display:none">■ Stop</button>
           </div>
         </div>
+      </div>
       </div>
     </section>
 
@@ -162,7 +215,7 @@
           </div>
           <span class="badge badge-hybrid-good" id="embServerBadge">EMBEDDED: CHECKING…</span>
         </div>
-        <div id="bootstrapGrid" class="hub-grid"></div>
+        <p class="muted" id="managed"></p><div id="bootstrapGrid" class="hub-grid"></div>
         <div id="bootstrapJobs" style="margin-top:12px"></div>
       </div>
 
@@ -409,5 +462,6 @@
 
   <div id="toast" class="toast"></div>
   <script src="{{ url_for('static', filename='app.js') }}"></script>
+  <script src="{{ url_for('static', filename='studio.js') }}"></script>
 </body>
 </html>

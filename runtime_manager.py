@@ -17,6 +17,10 @@ import sys
 import time
 from typing import Any
 
+from concurrent.futures import ThreadPoolExecutor
+
+import orchestrator
+import native_api
 import psutil
 import requests
 
@@ -34,6 +38,8 @@ BENCH_FILE = os.path.join(DATA_DIR, "benchmarks.json")
 from engine_bootstrap import (
     EMBEDDED_LLAMA_URL,
     get_embedded_llama_status,
+    COLIBRI_PORTABLE_DIR,
+    _find_exe_recursive,
 )
 
 OLLAMA_URL = "http://127.0.0.1:11434"
@@ -88,6 +94,8 @@ def get_ollama_status() -> dict[str, Any]:
     if online and isinstance(tags, dict):
         blobs_dir = os.path.join(os.path.expanduser("~"), ".ollama", "models", "blobs")
         manifests_dir = os.path.join(os.path.expanduser("~"), ".ollama", "models", "manifests")
+        _, running = _check_http_json(f"{OLLAMA_URL}/api/ps", timeout=.6)
+        loaded = {m.get("name") for m in (running or {}).get("models", [])} if isinstance(running,dict) else set()
         for m in tags.get("models", []):
             name = m.get("name", "")
             size_gb = round((m.get("size") or 0) / (1024**3), 2)
@@ -116,6 +124,8 @@ def get_ollama_status() -> dict[str, Any]:
                 "family": (m.get("details") or {}).get("family", ""),
                 "quant": (m.get("details") or {}).get("quantization_level", ""),
                 "healthy": healthy,
+                "remote": bool(m.get("remote_host") or m.get("remote_model")),
+                "loaded": name in loaded,
             })
     else:
         # Read local manifest folders even if server is stopped
@@ -143,8 +153,13 @@ def get_ollama_status() -> dict[str, Any]:
     }
 
 
+def _colibri_cli():
+    return _find_exe_recursive(COLIBRI_PORTABLE_DIR, "coli") or COLIBRI_CLI
+
+
 def get_colibri_status() -> dict[str, Any]:
-    present = os.path.isfile(COLIBRI_CLI)
+    cli = _colibri_cli()
+    present = os.path.isfile(cli)
     online, models_data = _check_http_json(f"{COLIBRI_URL}/v1/models", timeout=1.2)
     parsed: dict[str, str] = {}
     download_pct = None
@@ -155,8 +170,8 @@ def get_colibri_status() -> dict[str, Any]:
         if py_exe:
             try:
                 res = subprocess.run(
-                    [py_exe, COLIBRI_CLI, "status"],
-                    cwd=COLIBRI_DIR,
+                    [py_exe, cli, "status"],
+                    cwd=os.path.dirname(cli),
                     capture_output=True,
                     text=True,
                     timeout=6,
@@ -190,7 +205,7 @@ def get_colibri_status() -> dict[str, Any]:
 
     return {
         "installed": present,
-        "dir": COLIBRI_DIR,
+        "dir": os.path.dirname(cli),
         "online": online,
         "url": COLIBRI_URL,
         "model": parsed.get("model", "None"),
@@ -247,8 +262,9 @@ def start_ollama_server() -> dict[str, Any]:
 
 
 def colibri_action(action: str) -> dict[str, Any]:
-    if not os.path.isfile(COLIBRI_CLI):
-        return {"ok": False, "error": "Colibri repo not found in workspace."}
+    cli = _colibri_cli()
+    if not os.path.isfile(cli):
+        return {"ok": False, "error": "Install portable Colibri with its coli launcher first."}
     if action not in ("start", "stop", "status"):
         return {"ok": False, "error": f"Unsupported action: {action}"}
     py_exe = _python_exe()
@@ -257,8 +273,8 @@ def colibri_action(action: str) -> dict[str, Any]:
     try:
         if action == "start":
             res = subprocess.run(
-                [py_exe, COLIBRI_CLI, "start", "--background"],
-                cwd=COLIBRI_DIR,
+                [py_exe, cli, "start", "--background"],
+                cwd=os.path.dirname(cli),
                 capture_output=True,
                 text=True,
                 timeout=30,
@@ -266,8 +282,8 @@ def colibri_action(action: str) -> dict[str, Any]:
             )
         else:
             res = subprocess.run(
-                [py_exe, COLIBRI_CLI, action],
-                cwd=COLIBRI_DIR,
+                [py_exe, cli, action],
+                cwd=os.path.dirname(cli),
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -276,6 +292,7 @@ def colibri_action(action: str) -> dict[str, Any]:
         return {
             "ok": res.returncode == 0,
             "output": (res.stdout or res.stderr or "").strip(),
+            "error": (res.stderr or res.stdout or "Colibri failed. Run its model setup first.").strip() if res.returncode else None,
         }
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
@@ -304,38 +321,16 @@ def resolve_auto_backend(requested_model: str = "auto") -> dict[str, Any] | None
             return None
         return {"backend": "ollama", "base_url": OLLAMA_URL, "model": name}
 
-    emb = get_embedded_llama_status()
-    col = get_colibri_status()
-    oll = get_ollama_status()
-    if requested_model == "smart" and col["online"] and col["live_models"]:
-        return {"backend": "colibri", "base_url": COLIBRI_URL, "model": col["live_models"][0]}
-
-    if requested_model == "fast":
-        if emb["online"] and emb["live_models"]:
-            return {"backend": "embedded", "base_url": EMBEDDED_LLAMA_URL, "model": emb["live_models"][0]}
-        if oll["online"] and oll["models"]:
-            # Pick smallest healthy local non-cloud model for max tokens/sec
-            local = [
-                m for m in oll["models"]
-                if "cloud" not in m["name"].lower() and m.get("healthy", True) and (m["size_gb"] or 0) > 0
-            ]
-            local.sort(key=lambda m: m["size_gb"] or 999)
-            if local:
-                return {"backend": "ollama", "base_url": OLLAMA_URL, "model": local[0]["name"]}
-
-    # Default auto strategy: Embedded built-in llama-server -> Colibri -> fastest healthy non-VL Ollama model
-    if emb["online"] and emb["live_models"]:
-        return {"backend": "embedded", "base_url": EMBEDDED_LLAMA_URL, "model": emb["live_models"][0]}
-    if col["online"] and col["live_models"]:
-        return {"backend": "colibri", "base_url": COLIBRI_URL, "model": col["live_models"][0]}
-    if oll["online"] and oll["models"]:
-        local = [m for m in oll["models"] if "cloud" not in m["name"].lower() and m.get("healthy", True)]
-        if local:
-            # Prefer non-vision / non-thinking chat models for snappy interactive chat
-            non_vl = [m for m in local if "-vl" not in m["name"].lower() and "vl:" not in m["name"].lower()]
-            chosen = non_vl[0] if non_vl else local[0]
-            return {"backend": "ollama", "base_url": OLLAMA_URL, "model": chosen["name"]}
-    return None
+    # Probe local servers concurrently so one offline engine does not serialize all checks.
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        checks = [pool.submit(fn) for fn in (get_embedded_llama_status,get_colibri_status,get_ollama_status)]
+        emb, col, oll = (task.result() for task in checks)
+    selected = orchestrator.choose(requested_model,native_api.active(),emb,col,oll,
+                                   psutil.virtual_memory().available / 2**30,load_benchmarks())
+    if selected:
+        selected["base_url"] = {"embedded":EMBEDDED_LLAMA_URL,"colibri":COLIBRI_URL,
+                                 "ollama":OLLAMA_URL,"native":None}[selected["backend"]]
+    return selected
 
 
 def iter_generation(response: requests.Response, backend: str):

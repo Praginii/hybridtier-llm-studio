@@ -27,3 +27,8 @@ Thumbs.db
 .vscode/
 .idea/
 .env
+
+# Optional native acceleration
+ht_cpu.*
+native_cpu.obj
+libht_cpu.so
