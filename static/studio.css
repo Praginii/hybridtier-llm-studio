@@ -45,3 +45,7 @@ button:disabled{cursor:not-allowed;opacity:.55}
 .power-icon{background:#14475c;color:#7deafa;font-size:26px;font-weight:800;padding:0 13px;border-radius:10px}
 .start-card .btn{margin-left:auto;white-space:nowrap}
 @media(max-width:700px){.start-card{flex-wrap:wrap}.power-icon{display:none}}
+
+.history input[type=search]{background:#0c1422;color:var(--text);border:1px solid var(--border);border-radius:9px;padding:10px}
+.chat-messages{min-height:210px;height:clamp(210px,calc(100vh - 590px),680px)}
+@media(max-height:800px) and (min-width:900px){.container{padding-top:10px}#meters>div{padding:7px 12px}.tabs{margin:9px 0}.start-card{padding:8px 12px;margin-bottom:9px}.chat-shell{gap:8px;padding:12px}}

@@ -120,7 +120,7 @@
     </section>
     <section class="tab-panel" id="tab-native">
       <div class="card native-panel">
-        <div class="section-head"><div><h2>Native Qwen engine</h2>
+        <div class="section-head"><div><h2>HybridTier Native</h2>
           <p class="muted">Dense Qwen2 and Qwen2.5 · Text chat · GGUF v3</p></div>
           <span id="nativeState" class="tier-pill">Unloaded</span></div>
         <div class="native-fields">
@@ -162,7 +162,8 @@
           <div class="chat-toolbar-left">
             <label class="chat-lbl">Model</label>
             <select id="chatModelSelect">
-              <option value="auto">auto (Best live backend)</option>
+              <option value="hybridtier">HybridTier Native</option>
+              <option value="auto">Auto · all local engines</option>
               <option value="fast">fast (Fastest local model)</option>
               <option value="smart">smart (Colibri MoE)</option>
             </select>

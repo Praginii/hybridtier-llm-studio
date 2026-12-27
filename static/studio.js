@@ -105,7 +105,7 @@ globalThis.studio = (() => {
   const launch = async name => {
     starting = true;
     $("quick").disabled = true;
-    $("quickTitle").textContent = "Preparing local AI…";
+    $("quickTitle").textContent = "Preparing HybridTier Native…";
     try {
       await call("native/load",{name,automatic:true});
       await sync(true);
@@ -146,7 +146,7 @@ globalThis.studio = (() => {
       $("quick").textContent = active ? "Use this model" : suggested ? "Start on this PC" : "Download & start";
       $("quick").disabled = data.busy || !!download;
     }
-    if (data.stats.gpu_calls && $("stat2").textContent === "—") {
+    if (data.stats.gpu_calls && ($("stat2").textContent === "—" || $("stat2").textContent.endsWith("calls"))) {
       $("stat2").textContent = data.stats.gpu_calls+" calls";
     }
     const sel = $("chatModelSelect");
@@ -170,7 +170,7 @@ globalThis.studio = (() => {
     $("cpuFill").style.width = (((s.cache_mib || 0)-(s.gpu_mib || 0))*scale)+"%";
     $("nativeStats").replaceChildren(...(active ? [
       ["Total cache",s.cache_mib+" / "+s.budget_mib+" MiB"],["GPU share",s.gpu_mib+" MiB"],
-      ["File reads",s.file_read_mib+" MiB"],["CPU calls",s.cpu_calls],["GPU calls",s.gpu_calls],
+      ["File reads",s.file_read_mib+" MiB"],["CPU calls",s.cpu_calls],["GPU calls",s.gpu_calls],["Packed AVX2",s.accelerated ? s.fast_calls+" calls" : "Off"],
       ["Prompt tokens reused",data.reused],["Cache hits",s.hits],["Evictions",s.evictions],["Prefetched",s.prefetches]
     ]:[]).map(([label,val])=>{
       const item=document.createElement("div"), strong=document.createElement("strong");

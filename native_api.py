@@ -7,7 +7,7 @@ import time
 import uuid
 from pathlib import Path
 
-import psutil
+import orchestrator
 
 from flask import Blueprint, Response, jsonify, request
 from engine_bootstrap import MODELS_DIR
@@ -100,8 +100,7 @@ def change(action):
         threads = max(0,min(os.cpu_count() or 1,int(body.get("threads",0))))
         if body.get("automatic"):
             # A single allowance for host weights and any shared GPU allocations.
-            available = psutil.virtual_memory().available // 2**20
-            ram = max(32,min(8192,available-1024))
+            ram = 8192
             gpu = threads = 0
         replacement = Qwen(catalog()[name],ram,gpu,threads)
         if _model:
@@ -114,6 +113,17 @@ def change(action):
         _lock.release()
 
 
+def load_default():
+    """Called only with the native generation lock held."""
+    global _model, _label
+    items = catalog()
+    name = recommend(items)
+    if not name:
+        raise ValueError("Download a Qwen2.5 Instruct GGUF first.")
+    _model = Qwen(items[name],8192,0,0)
+    _label = name
+
+
 def completion(body, openai=False):
     model_id = body.get("model")
     def events():
@@ -122,25 +132,30 @@ def completion(body, openai=False):
             return
         try:
             _cancel.clear()
-            if _model is None or active()!=model_id:
+            if model_id=="hybridtier" and _model is None:
+                load_default()
+            if _model is None or (model_id!="hybridtier" and active()!=model_id):
                 raise ValueError("Load this model in Native engine first.")
             n = max(1,min(8192,int(body.get("max_tokens",256))))
             temperature = max(0,min(1.5,float(body.get("temperature",0.6))))
-            meta = dict(backend="native",model=model_id)
+            meta = dict(backend="native",model=active())
             yield dict(type="meta",**meta)
-            start, first = time.perf_counter(), None
+            start, first, last = time.perf_counter(), None, None
             for chunk in _model.generate(body["messages"],n,temperature):
                 if _cancel.is_set():
                     raise RuntimeError("Stopped")
-                first = first or time.perf_counter()
+                last = time.perf_counter()
+                first = first or last
                 if chunk:
                     yield dict(type="token",text=chunk)
             if first is None:
                 raise ValueError("Model returned no tokens")
             end = time.perf_counter()
             tokens = _model.count
+            rate = round(max(0,tokens-1)/max(last-first,.001),2)
+            orchestrator.observe("native",active(),tokens,rate)
             yield dict(type="done",exact=True,tokens=tokens,ttft_ms=round((first-start)*1000),
-                       decode_tps=round(max(0,tokens-1)/max(end-first,.001),2),
+                       decode_tps=rate,
                        total_s=round(end-start,2),prompt_tokens=_model.prompt_count,**meta)
         except Exception as exc:
             yield {"type":"error","error":str(exc)}

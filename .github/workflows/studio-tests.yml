@@ -38,6 +38,8 @@ jobs:
           if ($LASTEXITCODE) { exit 1 }
           python -m PyInstaller --noconfirm --windowed --onedir --name HybridTier_LLM --add-binary "ht_cpu.dll;." --add-data "templates;templates" --add-data "static;static" desktop_app.py
           if ($LASTEXITCODE) { exit 1 }
+          $smoke = Start-Process -FilePath ".\dist\HybridTier_LLM\HybridTier_LLM.exe" -ArgumentList "--self-test","--require-avx2" -WindowStyle Hidden -Wait -PassThru
+          if ($smoke.ExitCode -ne 0) { throw "Frozen app smoke test failed ($($smoke.ExitCode))" }
           & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" installer.iss
       - uses: actions/upload-artifact@v4
         if: github.event_name == 'push'

@@ -246,7 +246,8 @@ async function fetchRuntimes() {
   const chatSel = document.getElementById("chatModelSelect");
   const prevVal = chatSel.value;
   const opts = [
-    `<option value="auto">auto (Best live backend)</option>`,
+    `<option value="hybridtier">HybridTier Native</option>`,
+    `<option value="auto">Auto · all local engines</option>`,
     `<option value="fast">fast (Fastest healthy local)</option>`,
     `<option value="smart">smart (Colibri MoE)</option>`,
   ];
@@ -521,7 +522,7 @@ async function sendChatMessage() {
   let thinkText = "";
   let completed = false;
   let servedBy = document.getElementById("chatModelSelect").value;
-  chatState.native = servedBy.startsWith("native:");
+  chatState.native = servedBy === "hybridtier" || servedBy.startsWith("native:");
   try {
     const res = await fetch("/api/chat/stream", {
       method: "POST",
@@ -560,6 +561,7 @@ async function sendChatMessage() {
         if (!line.startsWith("data:")) continue;
         const evt = JSON.parse(line.slice(5).trim());
         if (evt.type === "meta") {
+          chatState.native = evt.backend === "native";
           servedBy = evt.model;
           infoEl.textContent = `Served by ${evt.backend}: ${evt.model}`;
         } else if (evt.type === "thinking") {
@@ -584,7 +586,7 @@ async function sendChatMessage() {
             assistant.content.textContent = "(Hit Max Tok while thinking — increase Max Tok or switch to a non-thinking model like qwen2.5:0.5b / fast.)";
           }
           assistant.meta.innerHTML =
-            `<span>${escHtml(evt.backend)} / ${escHtml(evt.model)}</span>` +
+            `<span>${escHtml(evt.backend === "native" ? "HybridTier" : evt.backend)} / ${escHtml(evt.model.replace(/^native:/, ""))}</span>` +
             `<span>TTFT ${evt.ttft_ms} ms</span>` +
             `<strong>${evt.decode_tps} tok/s</strong>` +
             `<span>${evt.tokens}${evt.exact ? "" : "~"} tok</span>`;

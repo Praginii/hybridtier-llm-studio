@@ -90,6 +90,15 @@ class HybridTierWindow(QMainWindow):
 
 
 def main() -> None:
+    if "--self-test" in sys.argv:
+        from native_qwen import cpu_kernel
+        client = backend.app.test_client()
+        for path in ("/", "/static/app.js", "/static/studio.js", "/static/studio.css"):
+            if client.get(path).status_code != 200:
+                sys.exit(2)
+        if "--require-avx2" in sys.argv and not cpu_kernel():
+            sys.exit(3)
+        return
     os.environ["HYBRIDTIER_NO_BROWSER"] = "1"
     port = _find_free_port(int(os.environ.get("HYBRIDTIER_PORT","5055")))
     server_thread = ServerThread(port)

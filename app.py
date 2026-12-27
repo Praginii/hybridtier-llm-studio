@@ -47,6 +47,7 @@ from runtime_manager import (
     start_ollama_server,
 )
 import native_api
+import orchestrator
 from studio_v2 import api, gpu_sample
 from turbo_manager import enable_turbo_mode, get_turbo_status, restore_default_mode
 
@@ -114,6 +115,11 @@ def _get_hw(force: bool = False) -> dict:
             _HW_CACHE = probe_all()
             _HW_CACHE_TS = time.time()
         return _HW_CACHE
+
+
+@app.get("/favicon.ico")
+def favicon():
+    return "", 204
 
 
 @app.route("/")
@@ -312,12 +318,14 @@ def api_chat_stream():
     temperature = _safe_float(body.get("temperature"), 0.6, 0.0, 1.5)
     allow_think = bool(body.get("think", False))
 
-    if requested.startswith("native:"):
+    if requested == "hybridtier" or requested.startswith("native:"):
         return native_api.completion(body)
     target = resolve_auto_backend(requested)
     if not target:
         return jsonify({"error": "Requested model unavailable. Check the selected engine or choose auto."}), 503
 
+    if target["backend"] == "native":
+        return native_api.completion(dict(body, model=target["model"]))
     backend = target["backend"]
     model = target["model"]
     rec_threads = min(os.cpu_count() or 4, int((_HW_CACHE or {}).get("cpu", {}).get("recommended_threads") or 4))
@@ -361,6 +369,8 @@ def api_chat_stream():
 
             with requests.post(url, json=payload, stream=True, timeout=240) as r:
                 if r.status_code != 200:
+                    if r.status_code >= 500:
+                        orchestrator.failed(backend,model)
                     yield sse({"type": "error", "error": f"HTTP {r.status_code}: {r.text[:300]}"})
                     return
                 for data in iter_generation(r, backend):
@@ -395,6 +405,8 @@ def api_chat_stream():
                 tps = round(tokens / decode_s, 2)
                 exact = False
 
+            if exact:
+                orchestrator.observe(backend, model, tokens, tps)
             yield sse({
                 "type": "done",
                 "backend": backend,
@@ -406,6 +418,8 @@ def api_chat_stream():
                 "total_s": round(t_end - t0, 2),
             })
         except Exception as exc:
+            if isinstance(exc, requests.RequestException):
+                orchestrator.failed(backend,model)
             yield sse({"type": "error", "error": str(exc)})
 
     return Response(
@@ -496,6 +510,7 @@ def api_export_report():
 @app.route("/v1/models")
 def openai_models():
     models = [
+        {"id": "hybridtier", "object": "model", "owned_by": "hybridtier"},
         {"id": "auto", "object": "model", "owned_by": "hybridtier"},
         {"id": "fast", "object": "model", "owned_by": "hybridtier"},
         {"id": "smart", "object": "model", "owned_by": "hybridtier"},
@@ -525,7 +540,7 @@ def openai_chat_completions():
         return jsonify({"error": {"message": "Expected a non-empty messages array of objects.",
                                   "type": "invalid_request_error"}}), 400
     req_model = payload.get("model", "auto").strip() or "auto"
-    if req_model.startswith("native:"):
+    if req_model == "hybridtier" or req_model.startswith("native:"):
         return native_api.completion(payload, openai=True)
     target = resolve_auto_backend(req_model)
     if not target:
@@ -536,6 +551,8 @@ def openai_chat_completions():
             }
         }), 503
 
+    if target["backend"] == "native":
+        return native_api.completion(dict(payload, model=target["model"]), openai=True)
     forward_payload = dict(payload)
     forward_payload["model"] = target["model"]
     upstream_url = (

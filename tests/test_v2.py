@@ -80,6 +80,8 @@ class Studio(unittest.TestCase):
     def test_restart_limited(self):
         server = engine_control.Server(self.tmp)
         process=Mock()
+        process.wait.return_value=1
+        server.log=Mock()
         server.process=process
         server.state="online"
         with patch.object(server,"_spawn") as launch, patch("engine_control.time.sleep"):
