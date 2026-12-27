@@ -3,7 +3,9 @@ import os
 import struct
 from concurrent.futures import ThreadPoolExecutor
 from threading import Lock
+import ctypes
 import codecs
+from pathlib import Path
 import time
 from collections import OrderedDict
 import numpy as np
@@ -106,10 +108,30 @@ def decode(buf, kind):
     return scale[:,:,None]*q - bias[:,:,None]
 
 
+def cpu_kernel():
+    """Optional AVX2 + FMA + F16C kernel. Never depend on it for portability."""
+    try:
+        if int(np.__version__.split(".")[0]) >= 2:
+            from numpy._core._multiarray_umath import __cpu_features__ as caps
+        else:
+            from numpy.core._multiarray_umath import __cpu_features__ as caps
+        if not all(caps.get(flag) for flag in ("AVX2","FMA3","F16C")):
+            return None
+        file = Path(__file__).with_name("ht_cpu.dll" if os.name == "nt" else "libht_cpu.so")
+        fn = ctypes.CDLL(str(file)).ht_project
+        fn.argtypes = [ctypes.c_char_p,ctypes.c_void_p,ctypes.c_void_p]+[ctypes.c_int]*4
+        fn.restype = None
+        return fn
+    except (OSError, ImportError, AttributeError):
+        return None
+
+
 class TierCache:
     """Hot tiles use one shared budget, even when the GPU reports unified memory."""
-    def __init__(self, f, index, ram_mib, gpu_mib):
+    def __init__(self, f, index, ram_mib, gpu_mib, threads=1):
         self.f, self.index = f, index
+        self.kernel, self.threads = cpu_kernel(),threads
+        self.fast_calls = 0
         self.maximum = ram_mib*MIB
         self.gpu_max = min(self.maximum, gpu_mib*MIB)
         self.gpu = None
@@ -186,6 +208,9 @@ class TierCache:
         out = np.empty((len(x), rows), "f")
         pending = None
         kind = self.index[name][1]
+        fast = self.kernel is not None and kind in (2,6,7,8,12,13,14)
+        if fast:
+            x = np.ascontiguousarray(x,dtype="f")
         for i in range(0, rows, tile):
             self.rebalance()
             key = name, i
@@ -203,11 +228,16 @@ class TierCache:
                 self.cache.move_to_end(key)
                 arr, handle, size = self.cache[key]
             else:
-                arr, handle = decode(block,kind).reshape(n,width), None
-                size = arr.nbytes
+                size = n*width*4
+                to_gpu = (self.gpu and self.device+size <= self.gpu_max and
+                          self.used+size <= self.limit and size >= 256*1024)
+                if fast and not to_gpu:
+                    arr, handle, size = block, None, len(block)
+                else:
+                    arr, handle = decode(block,kind).reshape(n,width), None
                 # Bypass on a full cache to avoid LRU thrashing in cyclic layer scans.
                 if self.used+size <= self.limit:
-                    if self.gpu and self.device+size <= self.gpu_max and size >= 256*1024:
+                    if to_gpu:
                         try:
                             handle = self.gpu.upload(arr)
                             self.device += size
@@ -221,6 +251,11 @@ class TierCache:
                     self.cache[key] = block, None, len(block)
                     self.used += len(block)
             if isinstance(arr,bytes):
+                if fast and len(x)==1:
+                    self.kernel(arr,x.ctypes.data,out[0,i:i+n].ctypes.data,n,width,kind,self.threads)
+                    self.cpu_calls += 1
+                    self.fast_calls += 1
+                    continue
                 arr = decode(arr,kind).reshape(n,width)
             if handle is not None:
                 try:
@@ -242,6 +277,7 @@ class TierCache:
                     hits=self.hits, evictions=self.evictions, cpu_calls=self.cpu_calls,
                     gpu_calls=self.gpu_calls, gpu=self.gpu.name if self.gpu else None,
                     warning=self.warning, prefetches=self.prefetches,
+                    accelerated=self.kernel is not None, fast_calls=self.fast_calls,
                     read_mib_s=round(self.read/MIB/max(.001,self.read_seconds),1))
 
 
@@ -351,7 +387,7 @@ class Qwen:
             self.stop = {m["tokenizer.ggml.eos_token_id"],self.tokens.ids["<|im_end|>"],
                          self.tokens.ids.get("<|endoftext|>")}
             self.head = "output.weight" if "output.weight" in index else "token_embd.weight"
-            self.cache = TierCache(self.f,index,ram_mib,gpu_mib)
+            self.cache = TierCache(self.f,index,ram_mib,gpu_mib,self.threads)
             self.small = {k:self.cache.read_rows(k,0,1)[0] for k,v in index.items() if len(v[0])==1}
         except Exception:
             self.close()

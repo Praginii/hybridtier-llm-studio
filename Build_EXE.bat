@@ -5,8 +5,11 @@ cd /d "%~dp0"
 
 python -m PyInstaller --version >nul 2>&1
 if errorlevel 1 python -m pip install "PyInstaller>=6"
+set EXTRA=
+call build_cpu.bat
+if not errorlevel 1 set "EXTRA=--add-binary ht_cpu.dll;."
 echo Building standalone HybridTier_LLM.exe (--onedir)...
-python -m PyInstaller --noconfirm --windowed --exclude-module torch --exclude-module matplotlib --exclude-module scipy --onedir ^
+python -m PyInstaller %EXTRA% --noconfirm --windowed --exclude-module torch --exclude-module matplotlib --exclude-module scipy --onedir ^
     --name "HybridTier_LLM" ^
     --add-data "templates;templates" ^
     --add-data "static;static" ^
