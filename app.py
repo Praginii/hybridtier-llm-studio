@@ -41,6 +41,7 @@ from runtime_manager import (
     benchmark_live_llm,
     colibri_action,
     detect_all_runtimes,
+    iter_generation,
     load_benchmarks,
     resolve_auto_backend,
     start_ollama_server,
@@ -300,15 +301,19 @@ def api_benchmark_llm():
 def api_chat_stream():
     """Real-time SSE streaming chat endpoint with live TTFT & tok/s telemetry."""
     body = request.get_json(silent=True) or {}
-    requested = (body.get("model") or "auto").strip()
-    messages = body.get("messages") or []
+    if not isinstance(body, dict) or not isinstance(body.get("model", "auto"), str):
+        return jsonify({"error": "Expected a JSON object with a string model."}), 400
+    requested = body.get("model", "auto").strip() or "auto"
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+        return jsonify({"error": "Expected a non-empty messages array of objects."}), 400
     max_tokens = _safe_int(body.get("max_tokens"), 768, 16, 2048)
     temperature = _safe_float(body.get("temperature"), 0.6, 0.0, 1.5)
     allow_think = bool(body.get("think", False))
 
     target = resolve_auto_backend(requested)
     if not target:
-        return jsonify({"error": "No live local backend online. Start Ollama or Colibri first."}), 503
+        return jsonify({"error": "Requested model unavailable. Check the selected engine or choose auto."}), 503
 
     backend = target["backend"]
     model = target["model"]
@@ -355,42 +360,26 @@ def api_chat_stream():
                 if r.status_code != 200:
                     yield sse({"type": "error", "error": f"HTTP {r.status_code}: {r.text[:300]}"})
                     return
-                for raw_line in r.iter_lines(decode_unicode=True):
-                    if not raw_line:
-                        continue
+                for data in iter_generation(r, backend):
                     if backend == "ollama":
-                        data = json.loads(raw_line)
                         msg = data.get("message") or {}
-                        think_chunk = msg.get("thinking") or ""
-                        if think_chunk:
-                            if t_first is None:
-                                t_first = time.perf_counter()
-                            approx_chars += len(think_chunk)
-                            yield sse({"type": "thinking", "text": think_chunk})
-                        chunk = msg.get("content") or ""
-                        if chunk:
-                            if t_first is None:
-                                t_first = time.perf_counter()
-                            approx_chars += len(chunk)
-                            yield sse({"type": "token", "text": chunk})
+                        thinking = msg.get("thinking")
                         if data.get("done"):
                             eval_count = data.get("eval_count")
                             eval_duration_ns = data.get("eval_duration")
-                            break
                     else:
-                        if not raw_line.startswith("data:"):
-                            continue
-                        raw = raw_line[5:].strip()
-                        if raw == "[DONE]":
-                            break
-                        data = json.loads(raw)
-                        chunk = ((data.get("choices") or [{}])[0].get("delta") or {}).get("content") or ""
+                        msg = (data.get("choices") or [{}])[0].get("delta") or {}
+                        thinking = msg.get("reasoning_content") or msg.get("reasoning")
+                    for kind, chunk in (("thinking", thinking), ("token", msg.get("content"))):
                         if chunk:
                             if t_first is None:
                                 t_first = time.perf_counter()
                             approx_chars += len(chunk)
-                            yield sse({"type": "token", "text": chunk})
+                            yield sse({"type": kind, "text": chunk})
 
+            if not approx_chars:
+                yield sse({"type": "error", "error": "The model returned no text."})
+                return
             t_end = time.perf_counter()
             ttft_ms = round(((t_first or t_end) - t0) * 1000.0, 0)
             decode_s = max(t_end - (t_first or t0), 1e-4)
@@ -522,13 +511,19 @@ def openai_models():
 
 @app.route("/v1/chat/completions", methods=["POST"])
 def openai_chat_completions():
-    payload = request.get_json(silent=True) or {}
-    req_model = str(payload.get("model") or "auto")
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict) or not isinstance(payload.get("model", "auto"), str):
+        return jsonify({"error": {"message": "Invalid chat request.", "type": "invalid_request_error"}}), 400
+    messages = payload.get("messages")
+    if not isinstance(messages, list) or not messages or not all(isinstance(m, dict) for m in messages):
+        return jsonify({"error": {"message": "Expected a non-empty messages array of objects.",
+                                  "type": "invalid_request_error"}}), 400
+    req_model = payload.get("model", "auto").strip() or "auto"
     target = resolve_auto_backend(req_model)
     if not target:
         return jsonify({
             "error": {
-                "message": "No live local backend online. Start Colibri or Ollama from the HybridTier dashboard.",
+                "message": "Requested model unavailable. Check the selected engine or choose auto.",
                 "type": "server_error",
             }
         }), 503
@@ -546,7 +541,7 @@ def openai_chat_completions():
 
     try:
         upstream = requests.post(upstream_url, json=forward_payload, stream=stream, timeout=180)
-        if not stream:
+        if not stream or not upstream.ok:
             return Response(
                 upstream.content,
                 status=upstream.status_code,
@@ -555,9 +550,10 @@ def openai_chat_completions():
             )
 
         def generate():
-            for chunk in upstream.iter_content(chunk_size=None):
-                if chunk:
-                    yield chunk
+            with upstream:
+                for chunk in upstream.iter_content(chunk_size=None):
+                    if chunk:
+                        yield chunk
 
         return Response(
             stream_with_context(generate()),

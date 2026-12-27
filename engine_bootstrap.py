@@ -10,6 +10,7 @@ Zero external installs, zero winget, zero PATH modification required.
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -157,26 +158,45 @@ def _set_job(job_id: str, **updates: Any) -> None:
         _JOBS[job_id] = cur
 
 
+def _reserve_job(job_id: str, status: str, label: str) -> bool:
+    with _LOCK:
+        if _JOBS.get(job_id, {}).get("status") in ("resolving", "downloading", "extracting"):
+            return False
+        _JOBS[job_id] = {"status": status, "label": label, "pct": 0,
+                         "updated_at": time.strftime("%H:%M:%S")}
+        return True
+
+
 def _download_file(url: str, dest_path: str, job_id: str, label: str) -> None:
-    part_path = dest_path + ".part"
-    headers = {"User-Agent": "HybridTier-LLM/1.0"}
+    # Two repositories can have the same basename. Keep their partial files separate.
+    source = hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+    part_path = f"{dest_path}.{source}.part"
+    headers = {"User-Agent": "HybridTier-LLM/1.0", "Accept-Encoding": "identity"}
     downloaded = os.path.getsize(part_path) if os.path.exists(part_path) else 0
     if downloaded > 0:
         headers["Range"] = f"bytes={downloaded}-"
 
     with requests.get(url, stream=True, headers=headers, timeout=60, allow_redirects=True) as r:
         if r.status_code == 416:
-            # Already complete
-            if os.path.exists(part_path):
-                os.replace(part_path, dest_path)
-            return
+            # A stale or oversized partial file is not proof of completion.
+            if downloaded:
+                os.remove(part_path)
+            raise RuntimeError("Server rejected the saved offset. Retry for a fresh download.")
         if r.status_code not in (200, 206):
             raise RuntimeError(f"HTTP {r.status_code} downloading {label}")
-        mode = "ab" if r.status_code == 206 and downloaded > 0 else "wb"
-        if mode == "wb":
+        if r.status_code == 206:
+            match = re.fullmatch(r"bytes (\d+)-(\d+)/(\d+)", r.headers.get("Content-Range", ""))
+            if not match:
+                raise RuntimeError("Missing or invalid Content-Range.")
+            start, end, total = map(int, match.groups())
+            if start != downloaded or not start <= end < total:
+                raise RuntimeError("Invalid resume offset or range.")
+            mode = "ab"
+        else:
+            mode = "wb"
             downloaded = 0
-        total_header = r.headers.get("Content-Length")
-        total = (int(total_header) + downloaded) if (total_header and total_header.isdigit()) else 0
+            length = r.headers.get("Content-Length")
+            total = int(length) if length is not None else None
 
         t0 = time.perf_counter()
         bytes_since = 0
@@ -184,12 +204,14 @@ def _download_file(url: str, dest_path: str, job_id: str, label: str) -> None:
             for chunk in r.iter_content(chunk_size=1024 * 512):
                 if not chunk:
                     continue
+                if r.status_code == 206 and downloaded + len(chunk) > end + 1:
+                    raise RuntimeError("Received more data than the requested range.")
                 f.write(chunk)
                 downloaded += len(chunk)
                 bytes_since += len(chunk)
                 elapsed = max(time.perf_counter() - t0, 1e-3)
                 speed_mbs = (bytes_since / (1024**2)) / elapsed
-                pct = round((downloaded / total) * 100.0, 1) if total > 0 else None
+                pct = round((downloaded / total) * 100.0, 1) if total else None
                 _set_job(
                     job_id,
                     status="downloading",
@@ -199,6 +221,14 @@ def _download_file(url: str, dest_path: str, job_id: str, label: str) -> None:
                     pct=pct,
                     speed_mbs=round(speed_mbs, 2),
                 )
+    if not downloaded or (total is not None and downloaded != total):
+        raise RuntimeError(f"Incomplete download ({downloaded} of {total} bytes). Retry to resume.")
+    if dest_path.lower().endswith(".gguf"):
+        with open(part_path, "rb") as f:
+            valid = f.read(4) == b"GGUF"
+        if not valid:
+            os.remove(part_path)
+            raise RuntimeError("The server did not return a GGUF model.")
     os.replace(part_path, dest_path)
 
 
@@ -235,11 +265,8 @@ def install_portable_engine_async(engine_id: str) -> dict[str, Any]:
     if engine_id not in ("llama_cpp", "colibri"):
         return {"ok": False, "error": f"Unknown engine: {engine_id}"}
     job_id = f"engine:{engine_id}"
-    with _LOCK:
-        if _JOBS.get(job_id, {}).get("status") in ("resolving", "downloading", "extracting"):
-            return {"ok": True, "message": f"{engine_id} installation is already running."}
-
-    _set_job(job_id, status="resolving", label=f"Resolving latest {engine_id}…", pct=0, error=None)
+    if not _reserve_job(job_id, "resolving", f"Resolving latest {engine_id}…"):
+        return {"ok": True, "job_id": job_id, "message": f"{engine_id} installation is already running."}
 
     def worker() -> None:
         try:
@@ -299,12 +326,9 @@ def download_gguf_async(model_id: str | None = None, custom_url: str | None = No
         return {"ok": False, "error": "Provide a starter model_id or custom_url."}
 
     dest_path = os.path.join(MODELS_DIR, filename)
-    job_id = f"model:{filename}"
-    with _LOCK:
-        if _JOBS.get(job_id, {}).get("status") in ("downloading",):
-            return {"ok": True, "message": f"{filename} is already downloading."}
-
-    _set_job(job_id, status="downloading", label=label, pct=0, error=None)
+    job_id = f"model:{os.path.normcase(filename)}"
+    if not _reserve_job(job_id, "downloading", label):
+        return {"ok": True, "job_id": job_id, "message": f"{filename} is already downloading."}
 
     def worker() -> None:
         try:
@@ -482,7 +506,7 @@ def delete_local_gguf(filename: str) -> dict[str, Any]:
 
 def get_bootstrap_status() -> dict[str, Any]:
     with _LOCK:
-        jobs_copy = dict(_JOBS)
+        jobs_copy = {key: job.copy() for key, job in _JOBS.items()}
     return {
         "engines_dir": ENGINES_DIR,
         "models_dir": MODELS_DIR,
