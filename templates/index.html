@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>HybridTier LLM — Adaptive CPU · RAM · GPU · NVMe Orchestrator</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}" />
+</head>
+<body>
+  <div class="bg-orb orb-1"></div>
+  <div class="bg-orb orb-2"></div>
+
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">HT</div>
+      <div>
+        <h1>HybridTier <span>LLM</span></h1>
+        <p class="subtitle">4-Tier Adaptive Local Inference · VRAM · Vulkan iGPU · RAM · NVMe Streaming</p>
+      </div>
+    </div>
+    <div class="topbar-actions">
+      <span id="hwTierBadge" class="tier-pill">Probing hardware…</span>
+      <button id="refreshAllBtn" class="btn btn-ghost">↻ Refresh</button>
+      <a href="/api/report.md" class="btn btn-primary">↓ Export Report</a>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- Live Hardware Telemetry -->
+    <section class="hw-grid" id="hwGrid">
+      <div class="card hw-card">
+        <div class="card-label">CPU TOPOLOGY</div>
+        <div class="hw-value" id="cpuName">—</div>
+        <div class="hw-meta" id="cpuMeta">Detecting cores &amp; SIMD…</div>
+        <div class="chip-row" id="cpuChips"></div>
+      </div>
+
+      <div class="card hw-card">
+        <div class="card-label">SYSTEM RAM &amp; BANDWIDTH</div>
+        <div class="hw-value"><span id="ramFree">—</span> <small>GB free / <span id="ramTotal">—</span> GB</small></div>
+        <div class="meter"><div class="meter-fill meter-ram" id="ramBar"></div></div>
+        <div class="hw-meta" id="ramMeta">Measuring LPDDR/DDR bandwidth…</div>
+      </div>
+
+      <div class="card hw-card">
+        <div class="card-label">GPU / ACCELERATOR</div>
+        <div class="hw-value" id="gpuName">—</div>
+        <div class="hw-meta" id="gpuMeta">Checking CUDA / ROCm / Vulkan…</div>
+        <div class="chip-row" id="gpuChips"></div>
+      </div>
+
+      <div class="card hw-card">
+        <div class="card-label">NVMe / SSD STORAGE TIER</div>
+        <div class="hw-value"><span id="diskFree">—</span> <small>GB free / <span id="diskTotal">—</span> GB</small></div>
+        <div class="hw-meta" id="diskMeta">Checking drive health &amp; pagefile…</div>
+        <div class="disk-actions">
+          <button id="benchDiskBtn" class="btn btn-sm btn-accent">⚡ Benchmark NVMe Read</button>
+          <span id="diskBenchVal" class="muted-inline"></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Smart Top Picks -->
+    <section class="section">
+      <div class="section-head">
+        <h2>Optimal Hybrid Picks For This Machine</h2>
+        <span class="muted">Zero OS pagefile thrashing — every model uses the right memory tier</span>
+      </div>
+      <div class="picks-grid" id="picksGrid"></div>
+    </section>
+
+    <!-- Visual 4-Tier Memory Pipeline -->
+    <section class="card section pipeline-card">
+      <div class="section-head">
+        <div>
+          <h2>4-Tier Memory Placement Visualizer</h2>
+          <p class="muted" id="selectedModelSub">Click any model below or use the custom calculator to inspect exact GB placement.</p>
+        </div>
+        <div id="selectedFitBadge" class="badge badge-optimal">—</div>
+      </div>
+
+      <div class="pipeline-bar-wrap">
+        <div class="pipeline-bar" id="pipelineBar"></div>
+        <div class="legend">
+          <span><i class="dot dot-vram"></i>VRAM (Discrete GPU)</span>
+          <span><i class="dot dot-igpu"></i>iGPU Vulkan (Shared)</span>
+          <span><i class="dot dot-ram"></i>RAM Dense Trunk</span>
+          <span><i class="dot dot-cache"></i>RAM Hot Expert Cache</span>
+          <span><i class="dot dot-nvme"></i>NVMe Expert Stream</span>
+          <span><i class="dot dot-swap"></i>OS Swap Trap (Avoid!)</span>
+        </div>
+      </div>
+
+      <div class="pipeline-details" id="pipelineDetails"></div>
+    </section>
+
+    <!-- Navigation Tabs -->
+    <div class="tabs">
+      <button class="tab active" data-tab="chat">💬 Live Chat</button>
+      <button class="tab" data-tab="hub">🧩 All Engines Hub</button>
+      <button class="tab" data-tab="store">🌐 Model Store</button>
+      <button class="tab" data-tab="turbo">⚡ Turbo &amp; OC Guard</button>
+      <button class="tab" data-tab="matrix">Model Placement Matrix</button>
+      <button class="tab" data-tab="custom">Custom Model Calculator</button>
+      <button class="tab" data-tab="runtimes">Benchmarker</button>
+    </div>
+
+    <!-- Tab 0: Live Streaming Chat Panel -->
+    <section class="tab-panel active" id="tab-chat">
+      <div class="card chat-shell">
+        <div class="chat-toolbar">
+          <div class="chat-toolbar-left">
+            <label class="chat-lbl">Model</label>
+            <select id="chatModelSelect">
+              <option value="auto">auto (Best live backend)</option>
+              <option value="fast">fast (Fastest local model)</option>
+              <option value="smart">smart (Colibri MoE)</option>
+            </select>
+            <span id="chatActiveInfo" class="muted">Ready</span>
+          </div>
+          <div class="chat-toolbar-right">
+            <label class="chat-lbl">Max Tok</label>
+            <input type="number" id="chatMaxTokens" value="768" min="64" max="2048" style="width:82px" />
+            <label class="chat-lbl">Temp</label>
+            <input type="number" id="chatTemp" value="0.6" min="0" max="1.5" step="0.1" style="width:68px" />
+            <label class="chat-lbl" style="display:flex;align-items:center;gap:4px;cursor:pointer" title="Disable reasoning overhead on supported models">
+              <input type="checkbox" id="chatAllowThink" /> Think
+            </label>
+            <button id="chatClearBtn" class="btn btn-sm btn-ghost">Clear</button>
+          </div>
+        </div>
+
+        <details class="chat-sys-wrap">
+          <summary>System prompt (optional)</summary>
+          <textarea id="chatSystemPrompt" rows="2" placeholder="You are a helpful, concise local AI assistant."></textarea>
+        </details>
+
+        <div class="chat-messages" id="chatMessages">
+          <div class="chat-empty" id="chatEmpty">
+            <strong>HybridTier Live Chat</strong>
+            <p class="muted">Real-time streaming chat with live TTFT, decode tok/s, and automatic routing between Ollama and Colibri.</p>
+          </div>
+        </div>
+
+        <div class="chat-composer">
+          <textarea id="chatInput" rows="2" placeholder="Message your local AI… (Enter to send, Shift+Enter for new line)"></textarea>
+          <div class="chat-send-col">
+            <button id="chatSendBtn" class="btn btn-primary">Send ➤</button>
+            <button id="chatStopBtn" class="btn btn-sm btn-ghost" style="display:none">■ Stop</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab: All Engines Hub -->
+    <section class="tab-panel" id="tab-hub">
+      <div class="card section" style="margin-top:0;margin-bottom:14px">
+        <div class="section-head">
+          <div>
+            <h2>Built-In Portable Engines &amp; Models (Zero External Install)</h2>
+            <p class="muted">Self-contained inside <code>engines/</code> and <code>models/</code> — works on any fresh PC without Ollama or Colibri pre-installed.</p>
+          </div>
+          <span class="badge badge-hybrid-good" id="embServerBadge">EMBEDDED: CHECKING…</span>
+        </div>
+        <div id="bootstrapGrid" class="hub-grid"></div>
+        <div id="bootstrapJobs" style="margin-top:12px"></div>
+      </div>
+
+      <div class="card section" style="margin-top:0">
+        <div class="section-head">
+          <div>
+            <h2>All Detected System Engines &amp; Caches</h2>
+            <p class="muted">Every local model runtime &amp; cache discovered on this PC in one place.</p>
+          </div>
+          <span class="tier-pill" id="hubTotalCached">Scanning…</span>
+        </div>
+        <div id="hubGrid" class="hub-grid"></div>
+      </div>
+    </section>
+
+    <!-- Tab: Open-Source Model Store (Live Hugging Face Search & 1-Click Install) -->
+    <section class="tab-panel" id="tab-store">
+      <div class="card section" style="margin-top:0">
+        <div class="section-head">
+          <div>
+            <h2>Open-Source Model Store (Hugging Face Hub)</h2>
+            <p class="muted">Search ANY open-source GGUF model, check automatic RAM fit for this PC, and install directly into the built-in engine.</p>
+          </div>
+          <span class="badge badge-hybrid-good">NO EXTERNAL INSTALL</span>
+        </div>
+
+        <div style="display:flex;gap:10px;margin-bottom:10px;flex-wrap:wrap">
+          <input type="text" id="storeSearchInput" placeholder="Search any open-source model (e.g. qwen2.5, llama-3.2, mistral abliterated, deepseek, gemma, phi)…" style="flex:1;min-width:240px" />
+          <button id="storeSearchBtn" class="btn btn-primary">🔍 Search Hub</button>
+        </div>
+
+        <div class="filter-row" style="margin-bottom:14px">
+          <button class="btn-chip store-quick" data-q="qwen2.5">Qwen 2.5</button>
+          <button class="btn-chip store-quick" data-q="llama-3.2">Llama 3.2</button>
+          <button class="btn-chip store-quick" data-q="abliterated">Uncensored / Abliterated</button>
+          <button class="btn-chip store-quick" data-q="deepseek-r1">DeepSeek-R1</button>
+          <button class="btn-chip store-quick" data-q="gemma">Gemma</button>
+          <button class="btn-chip store-quick" data-q="mistral-nemo">Mistral NeMo</button>
+          <button class="btn-chip store-quick" data-q="bonsai">Bonsai Ternary</button>
+        </div>
+
+        <div class="hub-grid">
+          <div class="hub-card">
+            <div class="rt-head"><h3>Search Results</h3><span id="storeCount" class="muted"></span></div>
+            <div id="storeResults"><div class="muted">Type a model name or click a quick tag above.</div></div>
+          </div>
+          <div class="hub-card">
+            <div class="rt-head"><h3 id="storeRepoTitle">Available GGUF Files</h3></div>
+            <div id="storeFiles"><div class="muted">Select a model on the left to see quantizations, exact GB sizes, and RAM fit badges.</div></div>
+          </div>
+        </div>
+
+        <div id="storeJobs" style="margin-top:12px"></div>
+      </div>
+    </section>
+
+    <!-- Tab: Safe Turbo & Hardware OC Guard -->
+    <section class="tab-panel" id="tab-turbo">
+      <div class="card section" style="margin-top:0">
+        <div class="section-head">
+          <div>
+            <h2>Safe Turbo Performance &amp; OC Feasibility Guard</h2>
+            <p class="muted">Reversible OS power plan boost + LLM process priority + hybrid P-core pinning — zero unsafe BIOS/voltage hacks.</p>
+          </div>
+          <span id="turboBadge" class="badge badge-muted">NORMAL</span>
+        </div>
+
+        <div class="turbo-actions-row">
+          <label class="inline-toggle-lbl">
+            <input type="checkbox" id="chkPinPCores" checked />
+            Pin active LLM engines to Intel P-cores (faster sync on hybrid CPUs)
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button id="turboEnableBtn" class="btn btn-accent">⚡ Enable Safe Turbo Mode</button>
+            <button id="turboRestoreBtn" class="btn btn-ghost">↺ Restore Default</button>
+          </div>
+        </div>
+
+        <div class="pipeline-details" id="turboStatsGrid" style="margin-top:14px"></div>
+        <div id="turboNotes" class="detail-box warn-box" style="margin-top:14px"></div>
+
+        <div class="turbo-tables">
+          <div class="card table-wrap">
+            <div class="section-head" style="padding:12px 14px 4px"><h3>Active LLM Processes</h3></div>
+            <table>
+              <thead><tr><th>PID</th><th>Process</th><th>RAM</th><th>Priority</th><th>Threads</th></tr></thead>
+              <tbody id="turboLlmBody"></tbody>
+            </table>
+          </div>
+          <div class="card table-wrap">
+            <div class="section-head" style="padding:12px 14px 4px"><h3>Top RAM Consumers (Free RAM = Faster MoE)</h3></div>
+            <table>
+              <thead><tr><th>App</th><th>Instances</th><th>RAM Used</th></tr></thead>
+              <tbody id="turboRamHogsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 1: Model Matrix -->
+    <section class="tab-panel" id="tab-matrix">
+      <div class="filter-row">
+        <button class="filter-chip active" data-filter="all">All</button>
+        <button class="filter-chip" data-filter="optimal">Best Fit</button>
+        <button class="filter-chip" data-filter="moe">MoE + NVMe Stream</button>
+        <button class="filter-chip" data-filter="ternary">Ternary (27B in RAM)</button>
+        <button class="filter-chip" data-filter="uncensored">Uncensored</button>
+        <button class="filter-chip" data-filter="anti-pattern">Swap Anti-Patterns</button>
+      </div>
+      <div class="table-wrap card">
+        <table>
+          <thead>
+            <tr>
+              <th>Model</th>
+              <th>Arch</th>
+              <th>Size</th>
+              <th>Verdict</th>
+              <th>Backend / Engine</th>
+              <th>Est. Decode*</th>
+              <th>RAM / Stream Split</th>
+              <th>Action</th>
+            </tr>
+          </thead>
+          <tbody id="modelTableBody"></tbody>
+        </table>
+      </div>
+      <p class="footnote">*Estimated decode ranges are theoretical bandwidth-bounded ceilings based on your live RAM/NVMe specs — not measured benchmarks. Use the <strong>Live Engines &amp; Benchmarker</strong> tab to record real tok/s.</p>
+    </section>
+
+    <!-- Tab 2: Custom Model Calculator -->
+    <section class="tab-panel" id="tab-custom">
+      <div class="card custom-grid">
+        <div class="controls">
+          <div class="control-group">
+            <label>Total Parameters: <strong id="lblTotalB">27B</strong></label>
+            <input type="range" id="inpTotalB" min="1" max="250" step="1" value="27" />
+          </div>
+          <div class="control-group">
+            <label>Quantization Bits / Weight: <strong id="lblBits">1.76 bit</strong></label>
+            <input type="range" id="inpBits" min="1.5" max="16" step="0.25" value="1.75" />
+            <div class="quick-quants">
+              <button class="btn-chip" data-bits="1.75">Ternary (1.75)</button>
+              <button class="btn-chip" data-bits="4.5">Q4_K_M (4.5)</button>
+              <button class="btn-chip" data-bits="8">Q8_0 (8)</button>
+              <button class="btn-chip" data-bits="16">FP16 (16)</button>
+            </div>
+          </div>
+          <div class="control-group inline-toggle">
+            <label><input type="checkbox" id="inpIsMoe" /> Mixture-of-Experts (MoE sparse routing)</label>
+          </div>
+          <div class="control-group" id="activeGroup" style="display:none">
+            <label>Active Parameters / Token: <strong id="lblActiveB">3B</strong></label>
+            <input type="range" id="inpActiveB" min="1" max="64" step="0.5" value="3" />
+          </div>
+          <div class="control-group inline-toggle">
+            <label><input type="checkbox" id="inpNaiveSwap" /> Compare vs. Naive OS Swap / AirLLM</label>
+          </div>
+          <button id="calcCustomBtn" class="btn btn-primary">Calculate Hybrid Placement</button>
+        </div>
+
+        <div class="custom-result" id="customResult">
+          <p class="muted">Adjust sliders to compare dense, ternary, and MoE NVMe-streaming placement live on your hardware.</p>
+        </div>
+      </div>
+    </section>
+
+    <!-- Tab 3: Live Engines & Benchmarker -->
+    <section class="tab-panel" id="tab-runtimes">
+      <div class="runtime-grid">
+        <div class="card runtime-card">
+          <div class="rt-head">
+            <h3>Colibri Engine</h3>
+            <span id="colStatusBadge" class="badge badge-muted">Checking…</span>
+          </div>
+          <div class="rt-body" id="colBody"></div>
+          <div class="rt-actions">
+            <button id="colStartBtn" class="btn btn-sm btn-primary">Start Server</button>
+            <button id="colStopBtn" class="btn btn-sm btn-ghost">Stop</button>
+          </div>
+        </div>
+
+        <div class="card runtime-card">
+          <div class="rt-head">
+            <h3>Ollama Runtime</h3>
+            <span id="ollStatusBadge" class="badge badge-muted">Checking…</span>
+          </div>
+          <div class="rt-body" id="ollBody"></div>
+          <div class="rt-actions">
+            <button id="ollStartBtn" class="btn btn-sm btn-primary">Start Ollama</button>
+          </div>
+        </div>
+
+        <div class="card runtime-card">
+          <div class="rt-head">
+            <h3>Hybrid Auto-Router API</h3>
+            <span class="badge badge-optimal">ONLINE</span>
+          </div>
+          <div class="rt-body">
+            <p class="muted">Point Aider, Continue, Cline, or any OpenAI-compatible client to one unified endpoint:</p>
+            <code class="code-box" id="routerUrlBox">http://127.0.0.1:5055/v1</code>
+            <p class="muted small-mt">Models: <code>auto</code> · <code>fast</code> (smallest local) · <code>smart</code> (Colibri MoE)</p>
+          </div>
+        </div>
+      </div>
+
+      <div class="card bench-card">
+        <h3>Live Real Token/sec Benchmarker</h3>
+        <div class="bench-controls">
+          <select id="benchBackend">
+            <option value="ollama">Ollama</option>
+            <option value="embedded">Embedded (Built-in)</option>
+            <option value="colibri">Colibri</option>
+          </select>
+          <input type="text" id="benchModel" placeholder="Model name (e.g. qwen2.5:0.5b)" value="qwen2.5:0.5b" />
+          <input type="number" id="benchTokens" value="96" min="16" max="512" />
+          <button id="runBenchBtn" class="btn btn-accent">▶ Run Live Benchmark</button>
+        </div>
+        <textarea id="benchPrompt" rows="2">Explain in 3 crisp sentences how keeping dense weights in RAM while streaming sparse MoE experts from NVMe beats OS pagefile swapping.</textarea>
+        <div id="benchLiveOutput" class="bench-output"></div>
+      </div>
+
+      <div class="card table-wrap" style="margin-top:16px">
+        <div class="section-head" style="padding:14px 16px 6px">
+          <h3>Saved Real Benchmark History</h3>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Time</th>
+              <th>Backend</th>
+              <th>Model</th>
+              <th>TTFT</th>
+              <th>Decode tok/s</th>
+              <th>Tokens</th>
+              <th>RAM Δ</th>
+            </tr>
+          </thead>
+          <tbody id="benchHistoryBody"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

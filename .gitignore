@@ -1,0 +1,28 @@
+# Downloaded portable engines & weights (auto-fetched inside the app)
+engines/
+models/
+*.gguf
+*.safetensors
+*.part
+*.tmp
+
+# Local runtime state & personal machine benchmarks
+data/
+
+# Python / build artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+build/
+dist/
+*.spec
+*.egg-info/
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env
