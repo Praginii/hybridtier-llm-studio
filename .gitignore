@@ -17,6 +17,7 @@ __pycache__/
 venv/
 build/
 dist/
+installer_out/
 *.spec
 *.egg-info/
 
